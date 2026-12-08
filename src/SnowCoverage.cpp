@@ -52,6 +52,7 @@ namespace SnowCoverage
 
 		bool    g_dirty{ false };
 		bool    g_everFilled{ false };
+		uint32_t g_rawSnowRevision{ 1 };
 
 		bool g_reportedComplete{ false };
 
@@ -152,6 +153,7 @@ namespace SnowCoverage
 		g_retryTime = 0.0;
 		g_everFilled = false;
 		g_reportedComplete = false;
+		++g_rawSnowRevision;
 	}
 
 	void ForgetWindow()
@@ -277,7 +279,11 @@ namespace SnowCoverage
 
 			probe.z = landZ;
 			const auto ground = Surfaces::GroundAt(probe);
-			g_coverage[index] = ground.type == Surfaces::Type::kSnow ? 255 : 0;
+			const uint8_t nextCov = ground.type == Surfaces::Type::kSnow ? 255 : 0;
+			if (nextCov != 0 && (g_coverage[index] == 0 || g_filledX[index] != cellX || g_filledY[index] != cellY)) {
+				++g_rawSnowRevision;
+			}
+			g_coverage[index] = nextCov;
 			g_filledX[index] = cellX;
 			g_filledY[index] = cellY;
 			g_dirty = true;
@@ -374,6 +380,39 @@ namespace SnowCoverage
 		const float top = texel(x0, y0) + (texel(x1, y0) - texel(x0, y0)) * fx;
 		const float bottom = texel(x0, y1) + (texel(x1, y1) - texel(x0, y1)) * fx;
 		return top + (bottom - top) * fy;
+	}
+
+	uint32_t RawSnowRevision()
+	{
+		return g_rawSnowRevision;
+	}
+
+	bool HasRawSnowNear(int32_t a_cellX, int32_t a_cellY, int32_t a_radius)
+	{
+		if (!Settings::enableSnowRaise || g_coverage.empty() || g_filledX.empty() || g_filledY.empty()) {
+			return true;
+		}
+		if (a_radius > static_cast<int32_t>(kTexels / 4)) {
+			return true;
+		}
+		const int32_t r = std::max(a_radius, 0);
+		for (int32_t dy = -r; dy <= r; ++dy) {
+			const int32_t cy = a_cellY + dy;
+			const uint32_t ty = static_cast<uint32_t>(cy) & kMask;
+			const size_t row = static_cast<size_t>(ty) * kTexels;
+			for (int32_t dx = -r; dx <= r; ++dx) {
+				const int32_t cx = a_cellX + dx;
+				const uint32_t tx = static_cast<uint32_t>(cx) & kMask;
+				const size_t idx = row + tx;
+				if (g_filledX[idx] != cx || g_filledY[idx] != cy) {
+					return true;
+				}
+				if (g_coverage[idx] != 0) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	ID3D11ShaderResourceView* View()

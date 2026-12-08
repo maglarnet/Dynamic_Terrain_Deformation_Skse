@@ -23,6 +23,7 @@
 #include <cmath>
 #include <vector>
 #include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Shelter
@@ -43,6 +44,24 @@ namespace Shelter
 		std::vector<uint8_t> g_roads, g_roadExpanded;
 		RoadSnowMask::Cache<SnowCoverage::kTexels> g_roadCache;
 		std::vector<uint8_t> g_coverageRoadExpanded;
+		uint32_t g_roadRevision{ 1 };
+		struct CoverageRoadCacheKey
+		{
+			uint32_t roadRevision{ 0 };
+			int32_t  baseX{ 0 };
+			int32_t  baseY{ 0 };
+			float    margin{ 0.0f };
+			int      seam{ -1 };
+			bool     excludeRoadSnow{ false };
+			bool     valid{ false };
+		};
+		CoverageRoadCacheKey g_coverageRoadCache{};
+		std::unordered_map<const void*, bool> g_roadModelCache;
+		std::vector<int32_t> g_skippedX;
+		std::vector<int32_t> g_skippedY;
+		uint32_t g_lastRawSnowRevision{ 0 };
+		int32_t  g_lastSnowProbeRadius{ -1 };
+		bool     g_anySnowSkipped{ false };
 		std::vector<ShelterProbe::LandCell> g_roadLand;
 		std::vector<double> g_roadRetryAt;
 		struct RoadCell { int32_t x{}, y{}; };
@@ -107,8 +126,32 @@ namespace Shelter
 			g_rowSums.assign(total, 0);
 			g_filledX.assign(total, -0x40000000);
 			g_filledY.assign(total, -0x40000000);
+			g_skippedX.assign(total, -0x40000000);
+			g_skippedY.assign(total, -0x40000000);
+			g_anySnowSkipped = false;
+			g_coverageRoadCache = {};
+			++g_roadRevision;
+			g_roadModelCache.clear();
 			g_landCache.assign(total, {});
 			g_allocated = true;
+		}
+
+		bool IsRoadBaseObject(RE::TESBoundObject* a_base, const char** a_outPath = nullptr)
+		{
+			if (a_outPath) { *a_outPath = nullptr; }
+			if (!a_base) { return false; }
+			if (g_roadModelCache.size() > 65536) { g_roadModelCache.clear(); }
+			auto [it, fresh] = g_roadModelCache.try_emplace(a_base, false);
+			if (fresh) {
+				auto* model = a_base->As<RE::TESObjectSTAT>();
+				const char* path = model ? model->GetModel() : nullptr;
+				it->second = path && RoadSnowMask::IsRoadModel(path);
+				if (a_outPath && it->second) { *a_outPath = path; }
+			} else if (a_outPath && it->second) {
+				auto* model = a_base->As<RE::TESObjectSTAT>();
+				*a_outPath = model ? model->GetModel() : nullptr;
+			}
+			return it->second;
 		}
 
 		bool IsActorHit(const RE::hkpCollidable* a_collidable)
@@ -173,14 +216,13 @@ namespace Shelter
 					object->GetCollisionLayer() == RE::COL_LAYER::kAnimStatic)) {
 				auto* ref = RE::TESHavokUtilities::FindCollidableRef(*object);
 				auto* base = ref ? ref->GetBaseObject() : nullptr;
-				auto* model = base ? base->As<RE::TESObjectSTAT>() : nullptr;
-				const char* path = model ? model->GetModel() : nullptr;
-				if (path && RoadSnowMask::IsRoadModel(path)) {
+				const char* path = nullptr;
+				if (IsRoadBaseObject(base, g_roadsLogged < 16 ? &path : nullptr)) {
 					a_road = true;
 					if (g_roadsLogged < 16) {
 						++g_roadsLogged;
 						logger::info("Road snow exclusion: ref={:08X} model={} heightAboveLand={:.2f}",
-							ref->GetFormID(), path, hit);
+							ref->GetFormID(), path ? path : "", hit);
 					}
 					return 255;
 				}
@@ -214,6 +256,8 @@ namespace Shelter
 		void RememberRoad(int32_t x, int32_t y, uint8_t coverage)
 		{
 			if (g_roadCache.Add(x, y, coverage)) {
+				++g_roadRevision;
+				g_coverageRoadCache.valid = false;
 				++g_revision;
 				g_capDirty = true;
 			}
@@ -241,10 +285,8 @@ namespace Shelter
 					if (g_roadCandidates.size() >= limit) { return RE::BSContainer::ForEachResult::kStop; }
 					if (!ref || ref->IsDisabled() || ref->IsMarkedForDeletion()) { return RE::BSContainer::ForEachResult::kContinue; }
 					auto* base = ref->GetBaseObject();
-					auto* model = base ? base->As<RE::TESObjectSTAT>() : nullptr;
-					const char* path = model ? model->GetModel() : nullptr;
 					auto* root = ref->Get3D();
-					if (!path || !root || !RoadSnowMask::IsRoadModel(path)) { return RE::BSContainer::ForEachResult::kContinue; }
+					if (!root || !IsRoadBaseObject(base)) { return RE::BSContainer::ForEachResult::kContinue; }
 					const auto& bound = root->worldBound;
 					if (!std::isfinite(bound.radius) || bound.radius <= 0 || bound.radius > 2048.0f ||
 						!std::isfinite(bound.center.x) || !std::isfinite(bound.center.y)) { return RE::BSContainer::ForEachResult::kContinue; }
@@ -427,6 +469,12 @@ namespace Shelter
 		g_roadRetryAt.clear();
 		g_roadCandidates.clear();
 		g_roadCache.Reset();
+		++g_roadRevision;
+		g_coverageRoadCache = {};
+		g_roadModelCache.clear();
+		g_skippedX.clear();
+		g_skippedY.clear();
+		g_anySnowSkipped = false;
 		g_roadCursor = 0; g_roadScanAt = 0; g_roadHavePosition = false;
 		g_raw.clear();
 		g_smooth.clear();
@@ -451,6 +499,9 @@ namespace Shelter
 
 		std::fill(g_filledX.begin(), g_filledX.end(), -0x40000000);
 		std::fill(g_filledY.begin(), g_filledY.end(), -0x40000000);
+		std::fill(g_skippedX.begin(), g_skippedX.end(), -0x40000000);
+		std::fill(g_skippedY.begin(), g_skippedY.end(), -0x40000000);
+		g_anySnowSkipped = false;
 		g_cursor = 0;
 		g_ageCursor = 0;
 		std::fill(g_landCache.begin(), g_landCache.end(), ShelterProbe::LandCell{});
@@ -460,6 +511,9 @@ namespace Shelter
 		std::fill(g_cap.begin(), g_cap.end(), static_cast<uint8_t>(255));
 		std::fill(g_roads.begin(), g_roads.end(), uint8_t{0});
 		g_roadCache.Reset();
+		++g_roadRevision;
+		g_coverageRoadCache = {};
+		g_roadModelCache.clear();
 		std::fill(g_roadLand.begin(), g_roadLand.end(), ShelterProbe::LandCell{});
 		std::fill(g_roadRetryAt.begin(), g_roadRetryAt.end(), 0.0);
 		g_roadCandidates.clear();
@@ -568,14 +622,28 @@ namespace Shelter
 			baseX, baseY, roof, g_centreCellX, g_centreCellY);
 		if (Settings::enableShelter && Settings::shelterMeshCap && Settings::excludeRoadSnow && g_allocated && g_haveCentre) {
 			constexpr uint32_t n = SnowCoverage::kTexels, mask = n - 1;
-			RoadSnowMask::ApplyToCoverage<n>(g_roadCache.Data(), output, g_coverageRoadExpanded.data(),
-				Settings::roadSnowMarginTexels, Settings::roadSnowSeamTexels,
-				[&](uint32_t i) {
-					const uint32_t tx = i & mask, ty = i / n;
-					const int32_t x = baseX + static_cast<int32_t>((tx - static_cast<uint32_t>(baseX)) & mask);
-					const int32_t y = baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(baseY)) & mask);
-					return g_roadCache.Contains(x, y);
-				});
+			const float margin = Settings::roadSnowMarginTexels;
+			const int seam = Settings::roadSnowSeamTexels;
+			const bool hit = g_coverageRoadCache.valid &&
+				g_coverageRoadCache.roadRevision == g_roadRevision &&
+				g_coverageRoadCache.baseX == baseX &&
+				g_coverageRoadCache.baseY == baseY &&
+				g_coverageRoadCache.margin == margin &&
+				g_coverageRoadCache.seam == seam &&
+				g_coverageRoadCache.excludeRoadSnow == Settings::excludeRoadSnow;
+			if (!hit) {
+				RoadSnowMask::Keep<n>(g_roadCache.Data(), g_coverageRoadExpanded.data(), margin, seam,
+					[&](uint32_t i) {
+						const uint32_t tx = i & mask, ty = i / n;
+						const int32_t x = baseX + static_cast<int32_t>((tx - static_cast<uint32_t>(baseX)) & mask);
+						const int32_t y = baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(baseY)) & mask);
+						return g_roadCache.Contains(x, y);
+					});
+				g_coverageRoadCache = { g_roadRevision, baseX, baseY, margin, seam, Settings::excludeRoadSnow, true };
+			}
+			RoadSnowMask::ApplyKeepToCoverage<n>(g_coverageRoadExpanded.data(), output);
+		} else {
+			g_coverageRoadCache.valid = false;
 		}
 		return scaled;
 	}
@@ -631,8 +699,27 @@ namespace Shelter
 		DiscoverRoads(tes, player, position, !paused && delta > 0 && delta < 0.25f ? delta : 0.0f);
 		for (uint32_t i = 0; i < refresh.cells; ++i) {
 			g_filledX[g_ageCursor] = -0x40000000;
+			g_skippedX[g_ageCursor] = -0x40000000;
 			g_ageCursor = (g_ageCursor + 1) % total;
 		}
+
+		const int32_t shelterSeam = std::clamp(Settings::shelterSeamTexels, 0, static_cast<int32_t>(kTexels / 4));
+		const int32_t snowSeam = std::clamp(Settings::snowSeamTexels, 0, static_cast<int32_t>(SnowCoverage::kTexels / 4));
+		const int32_t roadReach = Settings::excludeRoadSnow ?
+			(static_cast<int32_t>(std::ceil(std::max(Settings::roadSnowMarginTexels, 0.0f))) +
+				std::clamp(Settings::roadSnowSeamTexels, 0, 8)) : 0;
+		const int32_t snowProbeRadius = std::max(shelterSeam, roadReach) + snowSeam + 1;
+
+		const uint32_t rawSnowRev = SnowCoverage::RawSnowRevision();
+		if (g_anySnowSkipped && (rawSnowRev != g_lastRawSnowRevision ||
+			!Settings::shelterRefreshSnowOnly || snowProbeRadius != g_lastSnowProbeRadius)) {
+			std::fill(g_skippedX.begin(), g_skippedX.end(), -0x40000000);
+			std::fill(g_skippedY.begin(), g_skippedY.end(), -0x40000000);
+			g_anySnowSkipped = false;
+			g_probeSettled = false;
+		}
+		g_lastRawSnowRevision = rawSnowRev;
+		g_lastSnowProbeRadius = snowProbeRadius;
 
 		const uint32_t budget = static_cast<uint32_t>(std::max(Settings::shelterBudget, 1));
 
@@ -651,6 +738,16 @@ namespace Shelter
 				baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(baseY)) & kMask);
 
 			if (g_filledX[index] == cellX && g_filledY[index] == cellY) {
+				return ShelterScan::Result::kCached;
+			}
+			if (Settings::shelterRefreshSnowOnly && g_skippedX[index] == cellX && g_skippedY[index] == cellY) {
+				return ShelterScan::Result::kCached;
+			}
+			if (Settings::shelterRefreshSnowOnly && g_raw[index] == 0 && g_cap[index] == 255 &&
+				!SnowCoverage::HasRawSnowNear(cellX, cellY, snowProbeRadius)) {
+				g_skippedX[index] = cellX;
+				g_skippedY[index] = cellY;
+				g_anySnowSkipped = true;
 				return ShelterScan::Result::kCached;
 			}
 
@@ -703,6 +800,8 @@ namespace Shelter
 
 			g_filledX[index] = cellX;
 			g_filledY[index] = cellY;
+			g_skippedX[index] = -0x40000000;
+			g_skippedY[index] = -0x40000000;
 			return ShelterScan::Result::kUpdated;
 		});
 			g_probeSettled = scan.scanned == total;

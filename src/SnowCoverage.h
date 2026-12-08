@@ -28,6 +28,8 @@ namespace SnowCoverage
 	void ForgetWindow();
 
 	float At(float a_worldX, float a_worldY);
+	bool  HasRawSnowNear(int32_t a_cellX, int32_t a_cellY, int32_t a_radius);
+	uint32_t RawSnowRevision();
 
 	void BindDomain(ID3D11DeviceContext* a_context);
 	void UnbindDomain(ID3D11DeviceContext* a_context);

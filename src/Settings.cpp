@@ -284,6 +284,8 @@ namespace Settings
 			shelterHeight = Clamped(key, AsFloat(key, value, 1024.0f), 16.0f, 32768.0f);
 		} else if (key == "ShelterMeshCap") {
 			shelterMeshCap = AsBool(value);
+		} else if (key == "ShelterRefreshSnowOnly") {
+			shelterRefreshSnowOnly = AsBool(value);
 		} else if (key == "ExcludeRoadSnow") {
 			excludeRoadSnow = AsBool(value);
 		} else if (key == "RoadSnowMarginTexels") {
