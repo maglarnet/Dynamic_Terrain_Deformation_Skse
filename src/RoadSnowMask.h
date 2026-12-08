@@ -140,12 +140,18 @@ namespace RoadSnowMask
 		}
 	}
 
+	template <uint32_t N>
+	void ApplyKeepToCoverage(const uint8_t* keep, uint8_t* cover)
+	{
+		for (uint32_t i = 0; i < N * N; ++i) {
+			if (keep[i] != 255) { cover[i] = std::min(cover[i], CoverageFor(keep[i])); }
+		}
+	}
+
 	template <uint32_t N, class Valid>
 	void ApplyToCoverage(const uint8_t* roads, uint8_t* cover, uint8_t* keep, float margin, int seam, Valid valid)
 	{
 		Keep<N>(roads, keep, margin, seam, valid);
-		for (uint32_t i = 0; i < N * N; ++i) {
-			if (keep[i] != 255) { cover[i] = std::min(cover[i], CoverageFor(keep[i])); }
-		}
+		ApplyKeepToCoverage<N>(keep, cover);
 	}
 }
