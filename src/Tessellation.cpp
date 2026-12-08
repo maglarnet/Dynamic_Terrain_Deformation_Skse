@@ -49,7 +49,7 @@ namespace Tessellation
 			return out;
 		}
 
-		std::string EmitPrologue(bool a_displace, Mode a_mode)
+		std::string EmitPrologue(bool a_displace, Mode a_mode, bool a_forDomain = true)
 		{
 			std::string out =
 				"cbuffer PerFrame : register(b12)\n"
@@ -84,14 +84,10 @@ namespace Tessellation
 				blanket ? Settings::tessellationBlanketSpacing : 0.0f);
 			out += BlanketTessellation::source;
 
-			if (Settings::enableSurfaceMaterial) {
+			if (a_forDomain && Settings::enableSurfaceMaterial) {
 				out += std::format(
 					"cbuffer SurfaceMaterial : register(b{})\n"
 					"{{\n"
-					"\t\n"
-					"\t\n"
-					"\t\n"
-					"\t\n"
 					"\tfloat4 Material;\n"
 					"}};\n\n",
 					kMaterialSlot);
@@ -131,36 +127,36 @@ namespace Tessellation
 
 					const bool coarse = Clipmap::LevelCount() > 1;
 
+					if (a_forDomain) {
+						out +=
+							"Texture2D<float> ClipmapHeight : register(t0);\n"
+							"SamplerState     ClipmapSampler : register(s0);\n\n";
+					}
+
 					out += std::format(
-						"Texture2D<float> ClipmapHeight : register(t0);\n"
-						"SamplerState     ClipmapSampler : register(s0);\n\n"
 						"cbuffer ClipmapWindow : register(b{})\n"
 						"{{\n"
-						"\t\n"
 						"\tfloat4 Window;\n"
-						"\t\n"
 						"\tfloat4 Raise;\n"
 						"{}"
 						"}};\n\n"
 						"static const float kClipmapWorldSize = {:.4f}f;\n\n",
 						Clipmap::kParamsSlot,
-						coarse ? "\t\n"
-								 "\tfloat4 Window1;\n" :
-								 "",
+						coarse ? "\tfloat4 Window1;\n" : "",
 						Clipmap::kWorldSize);
 
 					if (coarse) {
+						if (a_forDomain) {
+							out += std::format(
+								"Texture2D<float> ClipmapHeight1 : register(t{});\n",
+								Clipmap::kLevel1Slot);
+						}
 						out += std::format(
-							"\n"
-							"\n"
-							"\n"
-							"\n"
-							"Texture2D<float> ClipmapHeight1 : register(t{});\n"
 							"static const float kClipmapWorldSize1 = {:.4f}f;\n\n",
-							Clipmap::kLevel1Slot, Clipmap::WorldSizeFor(1));
+							Clipmap::WorldSizeFor(1));
 					}
 
-					if (gated) {
+					if (a_forDomain && gated) {
 						out += std::format(
 							"Texture2D<float> ClipmapSurface : register(t{0});\n"
 							"Texture2D<float> ClipmapSurface1 : register(t{1});\n"
@@ -178,15 +174,18 @@ namespace Tessellation
 					Settings::snowRaiseHeight > 0.0f;
 
 				if (raising) {
+					if (a_forDomain) {
+						out += std::format(
+							"Texture2D<float> SnowCoverageMap : register(t{0});\n"
+							"SamplerState     SnowCoverageSampler : register(s{1});\n\n",
+							SnowCoverage::kSlot, SnowCoverage::kSamplerSlot);
+					}
 					out += std::format(
-						"Texture2D<float> SnowCoverageMap : register(t{0});\n"
-						"SamplerState     SnowCoverageSampler : register(s{1});\n\n"
-						"static const float kCoverageWorldSize = {2:.4f}f;\n"
-						"static const float kCoverageTexels    = {6:.1f}f;\n"
-						"static const float kRaiseHeight       = {3:.4f}f;\n"
-						"static const float kRaiseFadeEnd      = {4:.4f}f;\n"
-						"static const float kRaiseFadeStart    = {5:.4f}f;\n\n",
-						SnowCoverage::kSlot, SnowCoverage::kSamplerSlot,
+						"static const float kCoverageWorldSize = {0:.4f}f;\n"
+						"static const float kCoverageTexels    = {4:.1f}f;\n"
+						"static const float kRaiseHeight       = {1:.4f}f;\n"
+						"static const float kRaiseFadeEnd      = {2:.4f}f;\n"
+						"static const float kRaiseFadeStart    = {3:.4f}f;\n\n",
 						SnowCoverage::kWorldSize, Settings::snowRaiseHeight,
 						Settings::snowRaiseDistance,
 						std::max(Settings::snowRaiseDistance - Settings::snowRaiseFadeBand,
@@ -200,19 +199,26 @@ namespace Tessellation
 						Settings::snowRaiseCameraClearance);
 
 					if (Settings::shelterMeshCap) {
+						if (a_forDomain) {
+							out += std::format(
+								"Texture2D<float> SnowMeshCapMap : register(t{0});\n"
+								"SamplerState     SnowMeshCapSampler : register(s{1});\n\n",
+								Shelter::kSlot, Shelter::kSamplerSlot);
+						}
 						out += std::format(
-							"Texture2D<float> SnowMeshCapMap : register(t{0});\n"
-							"SamplerState     SnowMeshCapSampler : register(s{1});\n\n"
-							"static const float kMeshCapWorldSize = {2:.4f}f;\n"
-							"static const float kMeshCapTexels    = {3:.1f}f;\n"
-							"static const float kMeshCapFadeStart = {4:.4f}f;\n"
-							"static const float kMeshCapFadeEnd   = {5:.4f}f;\n\n",
-							Shelter::kSlot, Shelter::kSamplerSlot, Shelter::kWorldSize,
+							"static const float kMeshCapWorldSize = {0:.4f}f;\n"
+							"static const float kMeshCapTexels    = {1:.1f}f;\n"
+							"static const float kMeshCapFadeStart = {2:.4f}f;\n"
+							"static const float kMeshCapFadeEnd   = {3:.4f}f;\n\n",
+							Shelter::kWorldSize,
 							static_cast<float>(Shelter::kTexels),
-
 							Shelter::kWorldSize * 0.39f,
 							Shelter::kWorldSize * 0.47f);
 					}
+				}
+
+				if (!a_forDomain) {
+					return out;
 				}
 
 				out += "float SnowRaise(float3 worldPosition)\n{\n";
@@ -222,6 +228,9 @@ namespace Tessellation
 					out += "\treturn 0.0f;\n}\n\n";
 				} else {
 					out +=
+						"\tif (Raise.y <= 0.5f || Raise.x <= 0.0f) {\n"
+						"\t\treturn 0.0f;\n"
+						"\t}\n\n"
 						"\tconst float2 xy = worldPosition.xy + CameraPosAdjust.xy;\n\n"
 
 						"\tconst float2 fromCentre = abs(xy - Window.xy);\n"
@@ -247,21 +256,22 @@ namespace Tessellation
 
 					if (Settings::shelterMeshCap) {
 						out +=
+							"\tif (Raise.z > 0.5f) {\n"
+							"\t\tfloat2 cuv = xy / kMeshCapWorldSize;\n"
+							"\t\tconst float2 ct = cuv * kMeshCapTexels + 0.5f;\n"
+							"\t\tconst float2 ci = floor(ct);\n"
+							"\t\tfloat2 cf = ct - ci;\n"
+							"\t\tcf = cf * cf * (3.0f - 2.0f * cf);\n"
+							"\t\tcuv = (ci + cf - 0.5f) / kMeshCapTexels;\n\n"
+							"\t\tfloat cap = SnowMeshCapMap.SampleLevel(\n"
+							"\t\t\tSnowMeshCapSampler, cuv, 0.0f);\n\n"
 
-							"\tfloat2 cuv = xy / kMeshCapWorldSize;\n"
-							"\tconst float2 ct = cuv * kMeshCapTexels + 0.5f;\n"
-							"\tconst float2 ci = floor(ct);\n"
-							"\tfloat2 cf = ct - ci;\n"
-							"\tcf = cf * cf * (3.0f - 2.0f * cf);\n"
-							"\tcuv = (ci + cf - 0.5f) / kMeshCapTexels;\n\n"
-							"\tfloat cap = SnowMeshCapMap.SampleLevel(\n"
-							"\t\tSnowMeshCapSampler, cuv, 0.0f);\n\n"
+							"\t\tcap = lerp(cap, 1.0f, saturate(\n"
+							"\t\t\t(reach - kMeshCapFadeStart) /\n"
+							"\t\t\tmax(kMeshCapFadeEnd - kMeshCapFadeStart, 1e-3f)));\n\n"
 
-							"\tcap = lerp(cap, 1.0f, saturate(\n"
-							"\t\t(reach - kMeshCapFadeStart) /\n"
-							"\t\tmax(kMeshCapFadeEnd - kMeshCapFadeStart, 1e-3f)));\n\n"
-
-							"\tlift = min(lift, cap * kRaiseHeight);\n\n";
+							"\t\tlift = min(lift, cap * kRaiseHeight);\n"
+							"\t}\n\n";
 					}
 
 					// The camera collides with the ground under the raise; sink the raise
@@ -277,9 +287,6 @@ namespace Tessellation
 				}
 
 				out +=
-					"\n"
-					"\n"
-					"\n"
 					"float Displacement(float3 worldPosition)\n"
 					"{\n"
 					"\tfloat2 xy = worldPosition.xy + CameraPosAdjust.xy;\n";
@@ -296,22 +303,26 @@ namespace Tessellation
 					if (Clipmap::LevelCount() > 1) {
 
 						out += std::format(
-							"\tconst float2 fromCentre1 = abs(xy - Window1.xy);\n"
-							"\tconst float  edgeDist1   = max(fromCentre1.x, fromCentre1.y);\n"
-							"\tconst float  inWindow1   = 1.0f - saturate(\n"
-							"\t\t(edgeDist1 - Window1.z) / max(Window1.w - Window1.z, 1e-3f));\n\n"
-							"\tif (inWindow1 > 0.0f) {{\n"
-							"\t\tfloat fine = 0.0f;\n"
-							"\t\tfloat coarse = 0.0f;\n"
-							"\t\t[branch] if (inWindow > 0.0f) {{\n"
-							"\t\t\tfine = {};\n"
+							"\tif (Raise.w > 0.5f) {{\n"
+							"\t\tconst float2 fromCentre1 = abs(xy - Window1.xy);\n"
+							"\t\tconst float  edgeDist1   = max(fromCentre1.x, fromCentre1.y);\n"
+							"\t\tconst float  inWindow1   = 1.0f - saturate(\n"
+							"\t\t\t(edgeDist1 - Window1.z) / max(Window1.w - Window1.z, 1e-3f));\n\n"
+							"\t\tif (inWindow1 > 0.0f) {{\n"
+							"\t\t\tfloat fine = 0.0f;\n"
+							"\t\t\tfloat coarse = 0.0f;\n"
+							"\t\t\t[branch] if (inWindow > 0.0f) {{\n"
+							"\t\t\t\tfine = {};\n"
+							"\t\t\t}}\n"
+							"\t\t\t[branch] if (inWindow < 1.0f) {{\n"
+							"\t\t\t\tcoarse = {};\n"
+							"\t\t\t}}\n"
+							"\t\t\td += lerp(coarse, fine, inWindow) * inWindow1;\n"
 							"\t\t}}\n"
-							"\t\t[branch] if (inWindow < 1.0f) {{\n"
-							"\t\t\tcoarse = {};\n"
-							"\t\t}}\n"
-							"\t\td += lerp(coarse, fine, inWindow) * inWindow1;\n"
+							"\t}} else if (inWindow > 0.0f) {{\n"
+							"\t\td += {} * inWindow;\n"
 							"\t}}\n",
-							fineSample, coarseSample);
+							fineSample, coarseSample, fineSample);
 					} else {
 						out += std::format(
 							"\tif (inWindow > 0.0f) {{\n"
@@ -332,7 +343,7 @@ namespace Tessellation
 					"}\n\n";
 			}
 
-			if (a_displace) {
+			if (a_displace && a_forDomain) {
 
 				out +=
 					"float SurfaceOffset(float3 worldPosition)\n"
@@ -344,14 +355,19 @@ namespace Tessellation
 			return out;
 		}
 
-		std::string EmitPatchConstants(bool a_tessellate, Mode a_mode = Mode::kLandscape)
+		std::string EmitPatchConstantsStruct()
 		{
-			std::string out =
+			return
 				"struct PatchConstants\n"
 				"{\n"
 				"\tfloat edges[3] : SV_TessFactor;\n"
 				"\tfloat inside   : SV_InsideTessFactor;\n"
 				"};\n\n";
+		}
+
+		std::string EmitPatchConstants(bool a_tessellate, Mode a_mode = Mode::kLandscape)
+		{
+			std::string out = EmitPatchConstantsStruct();
 
 			if (a_mode == Mode::kAuthoredSnow) {
 				return out + R"(
@@ -381,9 +397,211 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				return out;
 			}
 
-			const bool bounded = Settings::useClipmap && Settings::enableTessellationBounds;
+			const bool field = a_mode == Mode::kLandscape || a_mode == Mode::kBloodDecal;
+			const bool bounded = field && Settings::useClipmap && Settings::enableTessellationBounds;
+			const bool coarse = field && Settings::useClipmap && Clipmap::LevelCount() > 1;
+			const bool raising = field && Settings::enableSnowRaise && Settings::useClipmap &&
+				Settings::snowRaiseHeight > 0.0f;
+			const bool flatCull = bounded && Settings::tessellationFlatBlanketCull;
 
-			if (bounded) {
+			if (flatCull) {
+				out += std::format(
+					"Texture2D<uint> FieldActivity : register(t{0});\n",
+					Clipmap::kActivitySlot);
+				if (coarse) {
+					out += std::format(
+						"Texture2D<uint> FieldActivity1 : register(t{0});\n",
+						Clipmap::kActivity1Slot);
+				}
+				if (raising) {
+					out += std::format(
+						"Texture2D<float> HsSnowCoverageMap : register(t{0});\n"
+						"static const int kCoverageMask = {1};\n",
+						SnowCoverage::kHullSlot,
+						static_cast<int>(SnowCoverage::kTexels - 1));
+					if (Settings::shelterMeshCap) {
+						out += std::format(
+							"Texture2D<float> HsSnowMeshCapMap : register(t{0});\n"
+							"static const int kMeshCapMask = {1};\n",
+							Shelter::kHullSlot,
+							static_cast<int>(Shelter::kTexels - 1));
+					}
+				}
+				out += std::format(
+					"\n"
+					"static const float kActivityCell  = {0:.6f}f;\n"
+					"{1}"
+					"static const int   kActivityMask  = {2};\n"
+					"static const float kBoundDepth    = {3:.4f}f;\n\n",
+					Clipmap::CellSizeFor(0) * static_cast<float>(Clipmap::kActivityRatio),
+					coarse ? std::format("static const float kActivityCell1 = {:.6f}f;\n",
+						Clipmap::CellSizeFor(1) * static_cast<float>(Clipmap::kActivityRatio)) : "",
+					Clipmap::kActivityTexels - 1,
+					std::max(Settings::tessellationBoundDepth, 1e-4f));
+
+				out +=
+					"void BoxReachBounds(float2 loW, float2 hiW, float2 centre, out float reachMin, out float reachMax)\n"
+					"{\n"
+					"\tconst float2 dMin = max(float2(0.0f, 0.0f), max(loW - centre, centre - hiW));\n"
+					"\tconst float2 dMax = max(abs(loW - centre), abs(hiW - centre));\n"
+					"\treachMin = max(dMin.x, dMin.y);\n"
+					"\treachMax = max(dMax.x, dMax.y);\n"
+					"}\n\n"
+					"float TileActivity(Texture2D<uint> map, float cell, float2 loW, float2 hiW, float4 win)\n"
+					"{\n"
+					"\tconst float pad = kGradEps + 0.01f;\n"
+					"\tconst float2 cLo = max(loW - pad, win.xy - win.w);\n"
+					"\tconst float2 cHi = min(hiW + pad, win.xy + win.w);\n"
+					"\tif (any(cLo > cHi)) {\n"
+					"\t\treturn 0.0f;\n"
+					"\t}\n"
+					"\tconst int2 a = int2(floor(cLo / cell));\n"
+					"\tconst int2 b = int2(floor(cHi / cell));\n"
+					"\tif (any(b - a > 7)) {\n"
+					"\t\treturn kBoundDepth;\n"
+					"\t}\n"
+					"\tfloat m = 0.0f;\n"
+					"\t[loop] for (int y = a.y; y <= b.y; ++y) {\n"
+					"\t\t[loop] for (int x = a.x; x <= b.x; ++x) {\n"
+					"\t\t\tm = max(m, asfloat(map.Load(int3(int2(x, y) & kActivityMask, 0))));\n"
+					"\t\t}\n"
+					"\t}\n"
+					"\treturn m;\n"
+					"}\n\n";
+
+				if (raising) {
+					out +=
+						"bool FlatBlanket(float2 loRel, float2 hiRel)\n"
+						"{\n"
+						"\tif (Raise.y <= 0.5f || Raise.x <= 0.0f) {\n"
+						"\t\treturn true;\n"
+						"\t}\n"
+						"\tconst float pad = kGradEps + 0.01f;\n"
+						"\tconst float2 loP = loRel - pad;\n"
+						"\tconst float2 hiP = hiRel + pad;\n"
+						"\tconst float2 loW = loP + CameraPosAdjust.xy;\n"
+						"\tconst float2 hiW = hiP + CameraPosAdjust.xy;\n\n"
+						"\tfloat reachMin, reachMax;\n"
+						"\tBoxReachBounds(loW, hiW, Window.xy, reachMin, reachMax);\n"
+						"\tif (reachMin >= kRaiseFadeEnd) {\n"
+						"\t\treturn true;\n"
+						"\t}\n\n"
+						"\tconst float kTexelSize = kCoverageWorldSize / kCoverageTexels;\n"
+						"\tconst int2 tMin = int2(floor(loW / kTexelSize + 0.5f)) - 1;\n"
+						"\tconst int2 tMax = int2(floor(hiW / kTexelSize + 0.5f));\n"
+						"\tif (any(tMax - tMin > 5)) {\n"
+						"\t\treturn false;\n"
+						"\t}\n\n"
+						"\tfloat coverMin = 1.0f;\n"
+						"\tfloat coverMax = 0.0f;\n"
+						"\t[loop] for (int y = tMin.y; y <= tMax.y; ++y) {\n"
+						"\t\t[loop] for (int x = tMin.x; x <= tMax.x; ++x) {\n"
+						"\t\t\tconst float c = HsSnowCoverageMap.Load(int3(int2(x, y) & kCoverageMask, 0));\n"
+						"\t\t\tcoverMin = min(coverMin, c);\n"
+						"\t\t\tcoverMax = max(coverMax, c);\n"
+						"\t\t\tif (coverMax > 0.5f && coverMax - coverMin > 1.0e-4f) {\n"
+						"\t\t\t\treturn false;\n"
+						"\t\t\t}\n"
+						"\t\t}\n"
+						"\t}\n"
+						"\tif (coverMax <= 0.5f) {\n"
+						"\t\treturn true;\n"
+						"\t}\n"
+						"\tif (reachMax > kRaiseFadeStart) {\n"
+						"\t\treturn false;\n"
+						"\t}\n"
+						"\tconst float2 closestCam = clamp(float2(0.0f, 0.0f), loP, hiP);\n"
+						"\tif (dot(closestCam, closestCam) < kCameraDuckOuter * kCameraDuckOuter) {\n"
+						"\t\treturn false;\n"
+						"\t}\n";
+
+					if (Settings::shelterMeshCap) {
+						out +=
+							"\tif (Raise.z > 0.5f && reachMin < kMeshCapFadeEnd) {\n"
+							"\t\tfloat capMin = 1.0f;\n"
+							"\t\tfloat capMax = 0.0f;\n"
+							"\t\t[loop] for (int y = tMin.y; y <= tMax.y; ++y) {\n"
+							"\t\t\t[loop] for (int x = tMin.x; x <= tMax.x; ++x) {\n"
+							"\t\t\t\tconst float c = HsSnowMeshCapMap.Load(int3(int2(x, y) & kMeshCapMask, 0));\n"
+							"\t\t\t\tcapMin = min(capMin, c);\n"
+							"\t\t\t\tcapMax = max(capMax, c);\n"
+							"\t\t\t\tif (capMax - capMin > 1.0e-4f || (capMin < 1.0f - 1.0e-4f && reachMax > kMeshCapFadeStart)) {\n"
+							"\t\t\t\t\treturn false;\n"
+							"\t\t\t\t}\n"
+							"\t\t\t}\n"
+							"\t\t}\n"
+							"\t}\n";
+					}
+
+					out +=
+						"\treturn true;\n"
+						"}\n\n";
+				}
+
+				out +=
+					"float RegionFactor(float length2, float2 loRel, float2 hiRel)\n"
+					"{\n"
+					"\tconst float near = clamp(length2 / kTargetSpacing, 1.0f, kMaxTess);\n"
+					"\tconst float far  = kRaiseSpacing > 0.0f ?\n"
+					"\t\tclamp(length2 / kRaiseSpacing, 1.0f, kMaxTess) : 1.0f;\n\n"
+					"\tconst float2 loW = loRel + CameraPosAdjust.xy;\n"
+					"\tconst float2 hiW = hiRel + CameraPosAdjust.xy;\n\n"
+					"\tfloat reach0Min, reach0Max;\n"
+					"\tBoxReachBounds(loW, hiW, Window.xy, reach0Min, reach0Max);\n"
+					"\tconst float away0 = saturate(\n"
+					"\t\t(reach0Min - Window.z) / max(Window.w - Window.z, 1e-3f));\n"
+					"\tfloat act0 = 0.0f;\n"
+					"\tif (away0 < 1.0f) {\n"
+					"\t\tact0 = saturate(TileActivity(FieldActivity, kActivityCell, loW, hiW, Window) / kBoundDepth);\n"
+					"\t}\n"
+					"\tconst float deform0 = (away0 < 1.0f) ? lerp(far, near, act0) : far;\n";
+
+				if (coarse) {
+					out += std::format(
+						"\tconst float mid1 = clamp(length2 / (kTargetSpacing * {0:.1f}f), 1.0f, kMaxTess);\n"
+						"\tfloat away1 = 1.0f;\n"
+						"\tfloat deform1 = far;\n"
+						"\tif (Raise.w > 0.5f) {{\n"
+						"\t\tfloat reach1Min, reach1Max;\n"
+						"\t\tBoxReachBounds(loW, hiW, Window1.xy, reach1Min, reach1Max);\n"
+						"\t\taway1 = saturate(\n"
+						"\t\t\t(reach1Min - Window1.z) / max(Window1.w - Window1.z, 1e-3f));\n"
+						"\t\tif (away1 < 1.0f && reach0Max > Window.z) {{\n"
+						"\t\t\tconst float act1 = saturate(TileActivity(FieldActivity1, kActivityCell1, loW, hiW, Window1) / kBoundDepth);\n"
+						"\t\t\tdeform1 = lerp(far, mid1, act1);\n"
+						"\t\t}}\n"
+						"\t}}\n"
+						"\tfloat result = max(lerp(deform0, far, away0), lerp(deform1, far, away1));\n"
+						"\tconst float inBlanketZone = (Raise.w > 0.5f) ? (1.0f - away1) : (1.0f - away0);\n",
+						Clipmap::kLevelScale);
+				} else {
+					out +=
+						"\tfloat result = lerp(deform0, far, away0);\n"
+						"\tconst float inBlanketZone = 1.0f - away0;\n";
+				}
+
+				if (raising) {
+					out +=
+						"\tif (kBlanketSpacing > 0.0f && inBlanketZone > 0.0f) {\n"
+						"\t\tconst float blanketMax = clamp(length2 / kBlanketSpacing, 1.0f, kMaxTess);\n"
+						"\t\tconst float blanket = lerp(far, max(far, blanketMax), inBlanketZone);\n"
+						"\t\tif (blanket > result && !FlatBlanket(loRel, hiRel)) {\n"
+						"\t\t\tresult = blanket;\n"
+						"\t\t}\n"
+						"\t}\n";
+				}
+
+				out +=
+					"\treturn result;\n"
+					"}\n\n"
+					"float EdgeFactor(float3 a, float3 b)\n"
+					"{\n"
+					"\tconst bool swap = (a.x > b.x) || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z)));\n"
+					"\tconst float3 pA = swap ? b : a;\n"
+					"\tconst float3 pB = swap ? a : b;\n"
+					"\treturn RegionFactor(length(pB - pA), min(pA.xy, pB.xy), max(pA.xy, pB.xy));\n"
+					"}\n\n";
+			} else if (bounded) {
 				out += std::format(
 					"Texture2D<uint> FieldActivity : register(t{});\n\n"
 					"static const float kActivityCell  = {:.6f}f;\n"
@@ -410,7 +628,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 					std::max(Settings::tessellationBoundDepth, 1e-4f));
 			}
 
-			if (Settings::useClipmap) {
+			if (!flatCull && Settings::useClipmap) {
 				out +=
 					"float EdgeFactor(float3 a, float3 b)\n"
 					"{\n"
@@ -436,15 +654,18 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 				const char* const nearTerm = bounded ? "gated" : "near";
 
-				if (Clipmap::LevelCount() > 1) {
+				if (coarse) {
 					out += std::format(
-						"\tconst float mid1    =\n"
-						"\t\tclamp(length2 / (kTargetSpacing * {0:.1f}f), 1.0f, kMaxTess);\n\n"
-						"\tconst float2 from1  = abs(mid - Window1.xy);\n"
-						"\tconst float  reach1 = max(from1.x, from1.y);\n"
-						"\tconst float  away1  = saturate(\n"
-						"\t\t(reach1 - Window1.z) / max(Window1.w - Window1.z, 1e-3f));\n\n"
-						"\treturn lerp(lerp({1}, mid1, away), far, away1);\n"
+						"\tif (Raise.w > 0.5f) {{\n"
+						"\t\tconst float mid1    =\n"
+						"\t\t\tclamp(length2 / (kTargetSpacing * {0:.1f}f), 1.0f, kMaxTess);\n\n"
+						"\t\tconst float2 from1  = abs(mid - Window1.xy);\n"
+						"\t\tconst float  reach1 = max(from1.x, from1.y);\n"
+						"\t\tconst float  away1  = saturate(\n"
+						"\t\t\t(reach1 - Window1.z) / max(Window1.w - Window1.z, 1e-3f));\n\n"
+						"\t\treturn lerp(lerp({1}, mid1, away), far, away1);\n"
+						"\t}}\n"
+						"\treturn lerp({1}, far, away);\n"
 						"}}\n\n",
 						Clipmap::kLevelScale, nearTerm);
 				} else {
@@ -453,7 +674,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 						"}}\n\n",
 						nearTerm);
 				}
-			} else {
+			} else if (!flatCull) {
 				out +=
 					"float EdgeFactor(float3 a, float3 b)\n"
 					"{\n"
@@ -474,13 +695,27 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 			if (a_mode == Mode::kBloodDecal) { out += PatchArea::cull; }
 
-			out +=
-				"\to.edges[0] = EdgeFactor(p1, p2);\n"
-				"\to.edges[1] = EdgeFactor(p2, p0);\n"
-				"\to.edges[2] = EdgeFactor(p0, p1);\n"
-				"\to.inside   = max(o.edges[0], max(o.edges[1], o.edges[2]));\n"
-				"\treturn o;\n"
-				"}\n\n";
+			if (flatCull) {
+				out +=
+					"\to.edges[0] = EdgeFactor(p1, p2);\n"
+					"\to.edges[1] = EdgeFactor(p2, p0);\n"
+					"\to.edges[2] = EdgeFactor(p0, p1);\n"
+					"\tconst float triLen = max(length(p1 - p0), max(length(p2 - p1), length(p0 - p2)));\n"
+					"\tconst float2 triLo = min(p0.xy, min(p1.xy, p2.xy));\n"
+					"\tconst float2 triHi = max(p0.xy, max(p1.xy, p2.xy));\n"
+					"\tconst float interior = RegionFactor(triLen, triLo, triHi);\n"
+					"\to.inside   = max(interior, max(o.edges[0], max(o.edges[1], o.edges[2])));\n"
+					"\treturn o;\n"
+					"}\n\n";
+			} else {
+				out +=
+					"\to.edges[0] = EdgeFactor(p1, p2);\n"
+					"\to.edges[1] = EdgeFactor(p2, p0);\n"
+					"\to.edges[2] = EdgeFactor(p0, p1);\n"
+					"\to.inside   = max(o.edges[0], max(o.edges[1], o.edges[2]));\n"
+					"\treturn o;\n"
+					"}\n\n";
+			}
 
 			return out;
 		}
@@ -739,6 +974,24 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			return out;
 		}
 
+		std::string BuildHullSource(const Reflection::Signature& a_signature, bool a_displace,
+			bool a_tessellate, Mode a_mode)
+		{
+			return EmitStruct(a_signature) +
+				EmitPrologue(a_displace, a_mode, false) +
+				EmitPatchConstants(a_tessellate, a_mode) +
+				EmitHull(Settings::tessellationWinding);
+		}
+
+		std::string BuildDomainSource(const Reflection::Signature& a_signature, bool a_displace,
+			Mode a_mode)
+		{
+			return EmitStruct(a_signature) +
+				EmitPrologue(a_displace, a_mode, true) +
+				EmitPatchConstantsStruct() +
+				EmitDomain(a_signature, a_displace, a_mode);
+		}
+
 		struct Pair
 		{
 			ID3D11HullShader*   hs{ nullptr };
@@ -829,12 +1082,8 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			const bool displace = WantsDisplacement(a_mode);
 			const bool tessellate = WantsSubdivision(a_mode);
 
-			const std::string common = EmitStruct(a_signature) +
-			                           EmitPrologue(displace, a_mode) +
-			                           EmitPatchConstants(tessellate, a_mode);
-
-			const std::string hsSource = common + EmitHull(Settings::tessellationWinding);
-			const std::string dsSource = common + EmitDomain(a_signature, displace, a_mode);
+			const std::string hsSource = BuildHullSource(a_signature, displace, tessellate, a_mode);
+			const std::string dsSource = BuildDomainSource(a_signature, displace, a_mode);
 
 			if (Settings::logGeneratedShaders) {
 				logger::info("Generated HS for 0x{:016X}:\n{}", a_vertexDesc, hsSource);
