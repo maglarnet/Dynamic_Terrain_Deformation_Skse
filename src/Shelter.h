@@ -19,6 +19,7 @@ namespace Shelter
 		"A shelter texel must be a coverage texel, or Combine has to resample");
 
 	inline constexpr uint32_t kSlot = 3;
+	inline constexpr uint32_t kHullSlot = 3;
 	inline constexpr uint32_t kSamplerSlot = 2;
 
 	bool Initialize();

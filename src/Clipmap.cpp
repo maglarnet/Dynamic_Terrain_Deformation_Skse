@@ -1223,6 +1223,9 @@ namespace Clipmap
 			}
 
 			window.raise[0] = Weather::RaiseScale();
+			window.raise[1] = SnowCoverage::Ready() ? 1.0f : 0.0f;
+			window.raise[2] = (Settings::shelterMeshCap && Shelter::Ready()) ? 1.0f : 0.0f;
+			window.raise[3] = (levels > 1 && g_srv[1] && g_activitySRV[1]) ? 1.0f : 0.0f;
 
 			{
 				const bool floored = Settings::snowGroundFloor && Settings::enableSnowRaise &&
@@ -1395,7 +1398,11 @@ namespace Clipmap
 
 	void BindDomain(ID3D11DeviceContext* a_context)
 	{
+		if (!a_context) {
+			return;
+		}
 		if (!Ready()) {
+			UnbindDomain(a_context);
 			return;
 		}
 		a_context->DSSetShaderResources(0, 1, &g_srv[0]);
@@ -1403,17 +1410,21 @@ namespace Clipmap
 		a_context->DSSetConstantBuffers(kParamsSlot, 1, &g_windowCB);
 		a_context->HSSetConstantBuffers(kParamsSlot, 1, &g_windowCB);
 
-		if (g_activitySRV[0]) {
-			a_context->HSSetShaderResources(kActivitySlot, 1, &g_activitySRV[0]);
-		}
+		ID3D11ShaderResourceView* activity[2] = {
+			g_activitySRV[0],
+			LevelCount() > 1 ? g_activitySRV[1] : nullptr
+		};
+		a_context->HSSetShaderResources(kActivitySlot, 2, activity);
 
-		if (LevelCount() > 1 && g_srv[1]) {
-			a_context->DSSetShaderResources(kLevel1Slot, 1, &g_srv[1]);
-		}
+		ID3D11ShaderResourceView* level1 = LevelCount() > 1 ? g_srv[1] : nullptr;
+		a_context->DSSetShaderResources(kLevel1Slot, 1, &level1);
 
-		if (MeshFieldReady()) {
-			a_context->DSSetShaderResources(kSurfaceSlot, 2, g_surfaceSRV);
-		}
+		const bool meshReady = MeshFieldReady();
+		ID3D11ShaderResourceView* surfaces[2] = {
+			meshReady ? g_surfaceSRV[0] : nullptr,
+			meshReady && LevelCount() > 1 ? g_surfaceSRV[1] : nullptr
+		};
+		a_context->DSSetShaderResources(kSurfaceSlot, 2, surfaces);
 	}
 
 	bool MeshFieldReady()
@@ -1453,7 +1464,8 @@ namespace Clipmap
 		a_context->DSSetShaderResources(kLevel1Slot, 1, &nullSRV);
 		ID3D11ShaderResourceView* nullSurfaces[2] = { nullptr, nullptr };
 		a_context->DSSetShaderResources(kSurfaceSlot, 2, nullSurfaces);
-		a_context->HSSetShaderResources(kActivitySlot, 1, &nullSRV);
+		ID3D11ShaderResourceView* nullAct[2] = { nullptr, nullptr };
+		a_context->HSSetShaderResources(kActivitySlot, 2, nullAct);
 		a_context->DSSetSamplers(0, 1, &nullSampler);
 		a_context->DSSetConstantBuffers(kParamsSlot, 1, &nullCB);
 		a_context->HSSetConstantBuffers(kParamsSlot, 1, &nullCB);

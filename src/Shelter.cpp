@@ -235,7 +235,8 @@ namespace Shelter
 			if (g_roadCursor >= g_roadCandidates.size() && g_probeClock.now >= g_roadScanAt) {
 				g_roadCandidates.clear(); g_roadCursor = 0;
 				g_roadScanAt = g_probeClock.now + 0.5;
-				std::unordered_set<uint64_t> queued;
+				static std::unordered_set<uint64_t> queued;
+				queued.clear();
 				constexpr size_t limit = 8192;
 				tes->ForEachReferenceInRange(player, 6144.0f, [&](RE::TESObjectREFR* ref) {
 					if (g_roadCandidates.size() >= limit) { return RE::BSContainer::ForEachResult::kStop; }
@@ -383,11 +384,16 @@ namespace Shelter
 
 	void BindDomain(ID3D11DeviceContext* a_context)
 	{
-		if (!a_context || !Ready()) {
+		if (!a_context) {
+			return;
+		}
+		if (!Ready() || !Settings::shelterMeshCap) {
+			UnbindDomain(a_context);
 			return;
 		}
 		a_context->DSSetShaderResources(kSlot, 1, &g_srv);
 		a_context->DSSetSamplers(kSamplerSlot, 1, &g_sampler);
+		a_context->HSSetShaderResources(kHullSlot, 1, &g_srv);
 	}
 
 	void UnbindDomain(ID3D11DeviceContext* a_context)
@@ -396,7 +402,10 @@ namespace Shelter
 			return;
 		}
 		ID3D11ShaderResourceView* nullSRV = nullptr;
+		ID3D11SamplerState*       nullSampler = nullptr;
 		a_context->DSSetShaderResources(kSlot, 1, &nullSRV);
+		a_context->DSSetSamplers(kSamplerSlot, 1, &nullSampler);
+		a_context->HSSetShaderResources(kHullSlot, 1, &nullSRV);
 	}
 
 	void Shutdown()

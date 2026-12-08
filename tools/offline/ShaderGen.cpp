@@ -169,14 +169,11 @@ namespace
 		const bool displace = Tessellation::WantsDisplacement(a_mode);
 		const bool tessellate = Tessellation::WantsSubdivision(a_mode);
 
-		const std::string common = Tessellation::EmitStruct(a_signature) +
-		                           Tessellation::EmitPrologue(displace, a_mode) +
-		                           Tessellation::EmitPatchConstants(tessellate, a_mode);
+		const std::string hs = Tessellation::BuildHullSource(a_signature, displace, tessellate, a_mode);
+		const std::string ds = Tessellation::BuildDomainSource(a_signature, displace, a_mode);
 
-		Check(common + Tessellation::EmitHull(Settings::tessellationWinding), "hs_5_0",
-			std::string(a_name) + "_hs", a_outDir);
-		Check(common + Tessellation::EmitDomain(a_signature, displace, a_mode), "ds_5_0",
-			std::string(a_name) + "_ds", a_outDir);
+		Check(hs, "hs_5_0", std::string(a_name) + "_hs", a_outDir);
+		Check(ds, "ds_5_0", std::string(a_name) + "_ds", a_outDir);
 	}
 }
 
@@ -184,13 +181,10 @@ void CheckAsyncCompiler()
 {
     const auto signature = ColourSignature();
     const bool displace = Tessellation::WantsDisplacement(Tessellation::Mode::kLandscape);
-    const auto common = Tessellation::EmitStruct(signature) +
-        Tessellation::EmitPrologue(displace, Tessellation::Mode::kLandscape) +
-        Tessellation::EmitPatchConstants(true);
     ShaderCompiler::Worker worker;
     auto job = std::make_shared<ShaderCompiler::Job>();
-    job->hullSource = common + Tessellation::EmitHull(Settings::tessellationWinding);
-    job->domainSource = common + Tessellation::EmitDomain(signature, displace, Tessellation::Mode::kLandscape);
+    job->hullSource = Tessellation::BuildHullSource(signature, displace, true, Tessellation::Mode::kLandscape);
+    job->domainSource = Tessellation::BuildDomainSource(signature, displace, Tessellation::Mode::kLandscape);
     worker.Submit(job);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!job->ready.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
@@ -257,8 +251,15 @@ int main(int a_argc, char** a_argv)
 	Settings::tessellationBlanketSpacing = 0.0f;
 	Generate("blanket_floor_off", ColourSignature(), outDir);
 	Settings::tessellationBlanketSpacing = 8.0f;
+	Settings::tessellationFlatBlanketCull = false;
+	Generate("blanket_floor_on_legacy", ColourSignature(), outDir);
+	Generate("blanket_floor_depth_legacy", DepthPrepassSignature(), outDir);
+	Settings::tessellationFlatBlanketCull = true;
 	Generate("blanket_floor_on", ColourSignature(), outDir);
 	Generate("blanket_floor_depth", DepthPrepassSignature(), outDir);
+	Settings::shelterMeshCap = false;
+	Generate("blanket_floor_nocap", ColourSignature(), outDir);
+	Settings::shelterMeshCap = true;
 
 	Settings::snowRaiseHeight = 0.0f;
 	Generate("raise_zero", ColourSignature(), outDir);

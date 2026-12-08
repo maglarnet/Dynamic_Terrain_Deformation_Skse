@@ -383,11 +383,16 @@ namespace SnowCoverage
 
 	void BindDomain(ID3D11DeviceContext* a_context)
 	{
-		if (!a_context || !Ready()) {
+		if (!a_context) {
+			return;
+		}
+		if (!Ready()) {
+			UnbindDomain(a_context);
 			return;
 		}
 		a_context->DSSetShaderResources(kSlot, 1, &g_srv);
 		a_context->DSSetSamplers(kSamplerSlot, 1, &g_sampler);
+		a_context->HSSetShaderResources(kHullSlot, 1, &g_srv);
 	}
 
 	void UnbindDomain(ID3D11DeviceContext* a_context)
@@ -399,5 +404,6 @@ namespace SnowCoverage
 		ID3D11SamplerState*       nullSampler = nullptr;
 		a_context->DSSetShaderResources(kSlot, 1, &nullSRV);
 		a_context->DSSetSamplers(kSamplerSlot, 1, &nullSampler);
+		a_context->HSSetShaderResources(kHullSlot, 1, &nullSRV);
 	}
 }
