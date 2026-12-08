@@ -22,7 +22,43 @@ namespace AuthoredSnowMath {
                    return std::tolower(static_cast<unsigned char>(a)) == b;
                }) != name.end();
     }
+    inline bool IsLodTexture(std::string_view path) {
+        std::string folded;
+        folded.reserve(path.size());
+        for (char c : path) {
+            folded.push_back(c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        size_t pos = 0;
+        while (pos < folded.size()) {
+            const size_t next = folded.find('\\', pos);
+            const bool isFile = next == std::string::npos;
+            const std::string_view part = std::string_view(folded).substr(pos, isFile ? folded.size() - pos : next - pos);
+            if (!isFile) {
+                if (part == "lod" || part.find("anvillod") != std::string_view::npos ||
+                    part.find("dyndolod") != std::string_view::npos ||
+                    part.find("xlodgen") != std::string_view::npos ||
+                    part.find("texgen") != std::string_view::npos ||
+                    part.find("distantlod") != std::string_view::npos) {
+                    return true;
+                }
+            } else {
+                std::string_view stem = part;
+                if (stem.ends_with(".dds")) stem.remove_suffix(4);
+                for (std::string_view suffix : { "_lod", "_lod0", "_lod4", "_lod8", "_lod16", "_lod32" }) {
+                    if (stem.ends_with(suffix)) return true;
+                }
+                if (stem == "lod" || stem.find("anvillod") != std::string_view::npos ||
+                    stem.find("dyndolod") != std::string_view::npos) {
+                    return true;
+                }
+            }
+            if (isFile) break;
+            pos = next + 1;
+        }
+        return false;
+    }
     inline bool MatchesTexture(std::string_view path, std::string_view pieces) {
+        if (IsLodTexture(path)) return false;
         const auto fold = [](char c) {
             return c == '/' ? '\\' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         };
@@ -220,5 +256,31 @@ namespace AuthoredSnowMath {
             const size_t c = size_t(Index(oy, height)) * width + Index(ox, width);
             for (uint32_t i = start[c]; i < start[c + 1]; ++i) visit(items[i]);
         }
+        template <class Visit>
+        bool AnyInBox(float x0, float y0, float x1, float y1, Visit&& visit) const {
+            if (!width || !height || x1 < minX || y1 < minY) return false;
+            const float maxX = minX + float(width) * cell, maxY = minY + float(height) * cell;
+            if (x0 > maxX || y0 > maxY) return false;
+            const uint32_t cx0 = Index(x0 - minX, width), cx1 = Index(x1 - minX, width);
+            const uint32_t cy0 = Index(y0 - minY, height), cy1 = Index(y1 - minY, height);
+            for (uint32_t cy = cy0; cy <= cy1; ++cy) {
+                for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+                    const size_t c = size_t(cy) * width + cx;
+                    for (uint32_t i = start[c]; i < start[c + 1]; ++i) {
+                        if (visit(items[i])) return true;
+                    }
+                }
+            }
+            return false;
+        }
     };
+    inline bool TriangleIntersectsBox(const Triangle& t, float x0, float y0, float z0,
+                                      float x1, float y1, float z1) {
+        const float lx = std::min({t.a.x, t.b.x, t.c.x}), hx = std::max({t.a.x, t.b.x, t.c.x});
+        if (hx < x0 || lx > x1) return false;
+        const float ly = std::min({t.a.y, t.b.y, t.c.y}), hy = std::max({t.a.y, t.b.y, t.c.y});
+        if (hy < y0 || ly > y1) return false;
+        const float lz = std::min({t.a.z, t.b.z, t.c.z}), hz = std::max({t.a.z, t.b.z, t.c.z});
+        return hz >= z0 && lz <= z1;
+    }
 }

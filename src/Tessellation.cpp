@@ -84,7 +84,7 @@ namespace Tessellation
 				blanket ? Settings::tessellationBlanketSpacing : 0.0f);
 			out += BlanketTessellation::source;
 
-			if (Settings::enableSurfaceMaterial) {
+			if (a_mode != Mode::kAuthoredSnow && Settings::enableSurfaceMaterial) {
 				out += std::format(
 					"cbuffer SurfaceMaterial : register(b{})\n"
 					"{{\n"
@@ -359,8 +359,8 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
  PatchConstants o;
  float3 a=ReconstructWorld(patch[0].f0),b=ReconstructWorld(patch[1].f0),c=ReconstructWorld(patch[2].f0);
  o.edges[0]=MeshEdge(b,c); o.edges[1]=MeshEdge(c,a); o.edges[2]=MeshEdge(a,b);
- float inside=MeshDetail(max(length(b-a),max(length(c-a),length(c-b))),
-  min(a.xy,min(b.xy,c.xy))+CameraPosAdjust.xy,max(a.xy,max(b.xy,c.xy))+CameraPosAdjust.xy);
+ float3 triLoW=min(a,min(b,c))+CameraPosAdjust.xyz,triHiW=max(a,max(b,c))+CameraPosAdjust.xyz;
+ float inside=BoxHitsDent(triLoW,triHiW)?MeshDetail(max(length(b-a),max(length(c-a),length(c-b))),triLoW.xy,triHiW.xy):1.0f;
  o.inside=max(inside,max(o.edges[0],max(o.edges[1],o.edges[2]))); return o;
 }
 )";
@@ -863,6 +863,17 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 		ID3D11Buffer* g_materialCB{ nullptr };
 
+		struct MeshDentCB
+		{
+			float dentMin[4]{};
+			float dentMax[4]{};
+		};
+		static_assert(sizeof(MeshDentCB) % 16 == 0);
+
+		ID3D11Buffer* g_meshDentCB{ nullptr };
+		MeshDentCB    g_lastMeshDentCB{};
+		bool          g_meshDentCBValid{ false };
+
 		bool EnsureBuffer(ID3D11Buffer*& a_buffer, size_t a_size, const char* a_what)
 		{
 			if (a_buffer) {
@@ -919,6 +930,32 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 		{
 			ID3D11Buffer* nullCB = nullptr;
 			a_context->DSSetConstantBuffers(kMaterialSlot, 1, &nullCB);
+		}
+
+		void BindMeshDent(ID3D11DeviceContext* a_context, const DrawMaterial& a_material)
+		{
+			const bool existed = g_meshDentCB != nullptr;
+			if (!EnsureBuffer(g_meshDentCB, sizeof(MeshDentCB), "authored snow dent bounds")) {
+				ID3D11Buffer* nullCB = nullptr;
+				a_context->HSSetConstantBuffers(kMaterialSlot, 1, &nullCB);
+				return;
+			}
+			if (!existed) {
+				g_meshDentCBValid = false;
+			}
+			MeshDentCB cb{};
+			std::memcpy(cb.dentMin, a_material.dentMin, sizeof(cb.dentMin));
+			std::memcpy(cb.dentMax, a_material.dentMax, sizeof(cb.dentMax));
+			if (!g_meshDentCBValid || std::memcmp(&g_lastMeshDentCB, &cb, sizeof(cb)) != 0) {
+				D3D11_MAPPED_SUBRESOURCE mapped{};
+				if (SUCCEEDED(a_context->Map(g_meshDentCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+					std::memcpy(mapped.pData, &cb, sizeof(cb));
+					a_context->Unmap(g_meshDentCB, 0);
+					g_lastMeshDentCB = cb;
+					g_meshDentCBValid = true;
+				}
+			}
+			a_context->HSSetConstantBuffers(kMaterialSlot, 1, &g_meshDentCB);
 		}
 
 		struct SavedState
@@ -1032,7 +1069,10 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 												Profiler::Scope::kLandscape);
 
 		g_active = true;
-		if (a_mode == Mode::kAuthoredSnow) { Clipmap::BindMeshDomain(context); }
+		if (a_mode == Mode::kAuthoredSnow) {
+			Clipmap::BindMeshDomain(context);
+			BindMeshDent(context, a_material);
+		}
 		if (a_mode == Mode::kLandscape && Settings::terrainBlendingCompatibility && Settings::terrainBlendingCullBackfaces) {
 			g_culling.Begin(context);
 			ID3D11RasterizerState* state{}; context->RSGetState(&state);
@@ -1156,5 +1196,10 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			g_materialCB->Release();
 			g_materialCB = nullptr;
 		}
+		if (g_meshDentCB) {
+			g_meshDentCB->Release();
+			g_meshDentCB = nullptr;
+		}
+		g_meshDentCBValid = false;
 	}
 }

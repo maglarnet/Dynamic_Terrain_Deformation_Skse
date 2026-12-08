@@ -10,6 +10,11 @@ namespace AuthoredSnow {
         float z{}, gx{}, gy{};
         bool through{};
     };
+    struct DentBounds {
+        float minX{}, minY{}, minZ{};
+        float maxX{}, maxY{}, maxZ{};
+        bool valid{};
+    };
     bool Matches(RE::BSGeometry* geometry);
     void BeginGather(float dt);
     bool Held();
@@ -17,7 +22,7 @@ namespace AuthoredSnow {
     bool FindContact(float x, float y, float bottom, float clearance, Contact& result);
     void NotePress(const Clipmap::Stamp& stamp);
     void NewFrame();
-    bool NeedsDraw(RE::BSGeometry* geometry);
+    bool NeedsDraw(RE::BSGeometry* geometry, DentBounds* outBounds = nullptr);
     void Reset();
     void Release();
 }

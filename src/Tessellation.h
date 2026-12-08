@@ -37,6 +37,9 @@ namespace Tessellation
 
 		float strengthScale{ 1.0f };
 
+		float dentMin[4]{};
+		float dentMax[4]{};
+
 	};
 
 	bool BeginDraw(uint64_t a_vertexDesc, const Reflection::Signature& a_signature,
