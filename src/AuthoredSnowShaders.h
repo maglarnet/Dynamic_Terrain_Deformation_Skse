@@ -13,6 +13,7 @@ namespace AuthoredSnowShaders {
         const bool coarse = Clipmap::LevelCount() > 1;
         std::string out = std::format(R"(
 cbuffer ClipmapWindow : register(b{0}) {{ float4 Window; float4 Raise; float4 Window1; }};
+cbuffer MeshDentBounds : register(b11) {{ float4 DentMin; float4 DentMax; }};
 Texture2D<float> ClipmapHeight : register(t0);
 Texture2D<float> ClipmapHeight1 : register(t{1});
 Texture2D<float> ClipmapSurface : register(t{2});
@@ -43,24 +44,39 @@ float InWindow(float2 xy, float4 window) {
  const float2 from = abs(xy - window.xy);
  return 1.0f - saturate((max(from.x, from.y) - window.z) / max(window.w - window.z, 1e-3f));
 }
+float BoxReachMin(float2 lo, float2 hi, float2 centre) {
+ const float2 dMin = max(float2(0.0f, 0.0f), max(lo - centre, centre - hi));
+ return max(dMin.x, dMin.y);
+}
+float BoxInWindow(float2 lo, float2 hi, float4 window) {
+ return 1.0f - saturate((BoxReachMin(lo, hi, window.xy) - window.z) / max(window.w - window.z, 1e-3f));
+}
 float Displacement(float3 relativePosition) {
  const float3 p = relativePosition + CameraPosAdjust.xyz;
  const float inWindow = InWindow(p.xy, Window);
- const float inWindow1 = kCoarseLevel ? InWindow(p.xy, Window1) : 0.0f;
+ const bool hasCoarse = kCoarseLevel && Raise.w > 0.5f;
+ const float inWindow1 = hasCoarse ? InWindow(p.xy, Window1) : 0.0f;
  float fine = 0.0f, coarse = 0.0f;
  [branch] if (inWindow > 0.0f) {
   fine = GatedField(ClipmapHeight, ClipmapSurface, ClipmapSampler, p.xy / kFieldWorld0, kFieldTexels, p.z, kSurfaceBand, false);
  }
- [branch] if (kCoarseLevel && inWindow < 1.0f && inWindow1 > 0.0f) {
+ [branch] if (hasCoarse && inWindow < 1.0f && inWindow1 > 0.0f) {
   coarse = GatedField(ClipmapHeight1, ClipmapSurface1, ClipmapSampler, p.xy / kFieldWorld1, kFieldTexels, p.z, kSurfaceBand, false);
  }
- return kCoarseLevel ? lerp(coarse, fine, inWindow) * inWindow1 : fine * inWindow;
+ return hasCoarse ? lerp(coarse, fine, inWindow) * inWindow1 : fine * inWindow;
 }
 float SnowRaise(float3 p) { return 0; }
 float SurfaceOffset(float3 p) { return Displacement(p); }
-float TileActivity(Texture2D<uint> map, float cell, float2 lo, float2 hi) {
- const int2 a = int2(floor(lo / cell)), b = int2(floor(hi / cell));
- if (any(b - a > 7)) return 1.0f;
+float TileActivityClamped(Texture2D<uint> map, float cell, float2 lo, float2 hi, float4 win, out bool overflow) {
+ overflow = false;
+ const float2 cLo = max(lo, win.xy - win.w);
+ const float2 cHi = min(hi, win.xy + win.w);
+ if (any(cLo > cHi)) return 0.0f;
+ const int2 a = int2(floor(cLo / cell)), b = int2(floor(cHi / cell));
+ if (any(b - a > 11)) {
+  overflow = true;
+  return kMeshBoundDepth;
+ }
  float activity = 0;
  [loop] for (int y = a.y; y <= b.y; ++y) {
   [loop] for (int x = a.x; x <= b.x; ++x) activity = max(activity, asfloat(map.Load(int3(int2(x, y) & kActivityMask, 0))));
@@ -68,24 +84,49 @@ float TileActivity(Texture2D<uint> map, float cell, float2 lo, float2 hi) {
  return activity;
 }
 float MeshActivity(float2 lo, float2 hi) {
- const float2 mid = (lo + hi) * 0.5f;
- const float2 from0 = abs(mid - Window.xy);
- if (max(from0.x, from0.y) < Window.w) return TileActivity(FieldActivity, kActivityCell0, lo, hi);
- const float2 from1 = abs(mid - Window1.xy);
- if (kCoarseLevel && max(from1.x, from1.y) < Window1.w) return TileActivity(FieldActivity1, kActivityCell1, lo, hi);
- return 0;
+ const bool hasCoarse = kCoarseLevel && Raise.w > 0.5f;
+ float activity = 0.0f;
+ if (BoxReachMin(lo, hi, Window.xy) < Window.w) {
+  bool overflow0 = false;
+  const float a0 = TileActivityClamped(FieldActivity, kActivityCell0, lo, hi, Window, overflow0);
+  if (!overflow0) {
+   activity = max(activity, a0);
+  } else if (hasCoarse) {
+   bool overflow1 = false;
+   activity = max(activity, TileActivityClamped(FieldActivity1, kActivityCell1, lo, hi, Window, overflow1));
+  } else {
+   return kMeshBoundDepth;
+  }
+ }
+ if (hasCoarse && BoxReachMin(lo, hi, Window1.xy) < Window1.w) {
+  const float2 dMax0 = max(abs(lo - Window.xy), abs(hi - Window.xy));
+  if (max(dMax0.x, dMax0.y) > Window.z) {
+   bool overflow1 = false;
+   activity = max(activity, TileActivityClamped(FieldActivity1, kActivityCell1, lo, hi, Window1, overflow1));
+  }
+ }
+ return activity;
 }
 float MeshDetail(float len, float2 lo, float2 hi) {
- const float2 mid = (lo + hi) * 0.5f;
- const float away = 1.0f - InWindow(mid, Window);
- const float within = kCoarseLevel ? InWindow(mid, Window1) : 1.0f - away;
+ const bool hasCoarse = kCoarseLevel && Raise.w > 0.5f;
+ const float away = 1.0f - BoxInWindow(lo, hi, Window);
+ const float within = hasCoarse ? BoxInWindow(lo, hi, Window1) : 1.0f - away;
+ if (within <= 0.0f) return 1.0f;
  const float spacing = kTargetSpacing * lerp(1.0f, kMeshLevelScale, away);
  const float active = saturate(MeshActivity(lo, hi) / kMeshBoundDepth) * within;
  return lerp(1.0f, clamp(len / spacing, 1.0f, kMaxTess), active);
 }
+bool BoxHitsDent(float3 loW, float3 hiW) {
+ if (DentMin.w <= 0.5f) return true;
+ return !any(hiW < DentMin.xyz) && !any(loW > DentMax.xyz);
+}
 float MeshEdge(float3 a, float3 b) {
- const float2 aw = a.xy + CameraPosAdjust.xy, bw = b.xy + CameraPosAdjust.xy;
- return MeshDetail(length(b - a), min(aw, bw), max(aw, bw));
+ const bool swap = (a.x > b.x) || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z)));
+ const float3 pA = swap ? b : a, pB = swap ? a : b;
+ const float3 aW = pA + CameraPosAdjust.xyz, bW = pB + CameraPosAdjust.xyz;
+ const float3 loW = min(aW, bW), hiW = max(aW, bW);
+ if (!BoxHitsDent(loW, hiW)) return 1.0f;
+ return MeshDetail(length(pB - pA), loW.xy, hiW.xy);
 }
 )";
         return out;

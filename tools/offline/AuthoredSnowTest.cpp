@@ -66,8 +66,15 @@ int main() {
         Require(!MatchesTexture("textures\\landscape\\Snow01.dds", " , "), "blank pieces match nothing");
         Require(MatchesTexture("textures\\landscape\\Snow01.dds", "landscape\\snow0") &&
                     MatchesTexture("textures\\landscape\\snow02.dds", "landscape\\snow0") &&
-                    !MatchesTexture("textures\\landscape\\SnowRocks01.dds", "landscape\\snow0"),
-                "the default takes snow and leaves out snow rocks");
+                    MatchesTexture("textures\\architecture\\snow_lodge\\landscape\\snow01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\landscape\\SnowRocks01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\anvillod\\pbr\\landscape\\snow01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\dyndolod\\landscape\\snow01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("lod\\landscape\\snow01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\lod\\landscape\\snow01.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\landscape\\snow01_lod.dds", "landscape\\snow0") &&
+                    !MatchesTexture("textures\\landscape\\snow01_lod4.dds", "landscape\\snow0"),
+                "the default takes snow and leaves out snow rocks and LOD textures");
         std::puts("PASS snow mesh names and diffuse texture pieces");
 
         Triangle roof{{0, 0, 100}, {10, 0, 120}, {0, 10, 100}};
@@ -193,6 +200,16 @@ int main() {
         bool found = false;
         wide.ForEach(7400, 7400, [&](uint32_t i) { found |= Height(huge[i], 7400, 7400, z, gx, gy); });
         Require(found, "a face spanning the whole grid was lost");
+        Require(grid.AnyInBox(100, 100, 200, 200, [&](uint32_t i) {
+                    return TriangleIntersectsBox(faces[i], 100, 100, 0, 200, 200, 20);
+                }),
+                "box query hits overlapping z=10 faces");
+        Require(!grid.AnyInBox(100, 100, 200, 200, [&](uint32_t i) {
+                    return TriangleIntersectsBox(faces[i], 100, 100, 80, 200, 200, 160);
+                }),
+                "box query rejects z-disjoint roof/ground stamp");
+        Require(!grid.AnyInBox(-200, -200, -50, -50, [&](uint32_t) { return true; }),
+                "box query outside mesh visits nothing");
         std::printf("PASS face grid: %zu points on 3,200 faces, at most %zu tested each; spanning faces kept\n", tested,
                     most);
 
