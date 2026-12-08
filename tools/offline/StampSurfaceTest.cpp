@@ -56,7 +56,6 @@ struct Params
 
 	float raise[4]{ 0, 1, 0, 0 };
 	float raiseWindow[4]{ 0, 0, 1.0e6f, 2.0e6f };
-	float stampBounds[Clipmap::kMaxStamps][4]{};
 	float stampSurface[Clipmap::kMaxStamps][4]{};
 	float meshSnow[4]{};
 	Params()
@@ -87,6 +86,8 @@ class Field
 	ComPtr<ID3D11ShaderResourceView> surfaceSRV, nextSurfaceSRV;
 	ComPtr<ID3D11UnorderedAccessView> surfaceUAV, nextSurfaceUAV;
 	ComPtr<ID3D11Buffer> cb;
+	ComPtr<ID3D11Buffer> boundsBuffer;
+	ComPtr<ID3D11ShaderResourceView> boundsSRV;
 	ComPtr<ID3D11SamplerState> sampler;
 	DXGI_FORMAT metadataFormat;
 public:
@@ -141,6 +142,17 @@ public:
 		buffer.ByteWidth = sizeof(Params);
 		buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 		Check(device->CreateBuffer(&buffer, nullptr, &cb), "Params buffer");
+		D3D11_BUFFER_DESC bounds{};
+		bounds.ByteWidth = Clipmap::kMaxStamps * sizeof(float[4]);
+		bounds.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		bounds.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		bounds.StructureByteStride = sizeof(float[4]);
+		Check(device->CreateBuffer(&bounds, nullptr, &boundsBuffer), "Stamp bounds buffer");
+		D3D11_SHADER_RESOURCE_VIEW_DESC boundsView{};
+		boundsView.Format = DXGI_FORMAT_UNKNOWN;
+		boundsView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+		boundsView.Buffer.NumElements = Clipmap::kMaxStamps;
+		Check(device->CreateShaderResourceView(boundsBuffer.Get(), &boundsView, &boundsSRV), "Stamp bounds SRV");
 		D3D11_SAMPLER_DESC sd{};
 		sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
 		sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -434,24 +446,26 @@ Out main(PatchConstants c, float3 b : SV_DomainLocation, const OutputPatch<CP, 3
 	}
 	void Step(Params params, bool seed = false)
 	{
-		Clipmap::FillStampBounds(params, static_cast<uint32_t>(params.control[1]));
+		float bounds[Clipmap::kMaxStamps][4]{};
+		Clipmap::FillStampBounds(params, static_cast<uint32_t>(params.control[1]), bounds);
 		context->UpdateSubresource(cb.Get(), 0, nullptr, &params, 0, 0);
+		context->UpdateSubresource(boundsBuffer.Get(), 0, nullptr, bounds, 0, 0);
 		const bool surfaces = params.meshSnow[0] > 0.5f;
 		ID3D11UnorderedAccessView* uavs[]{ nextHeightUAV.Get(), metaUAV.Get(), activityUAV.Get(),
 			surfaces ? nextSurfaceUAV.Get() : nullptr };
 		ID3D11ShaderResourceView* srvs[]{ nullptr, seed ? coarseHeight.Get() : nullptr,
 			seed ? coarseMeta.Get() : nullptr, coverageSRV.Get(), meshCapSRV.Get(), heightSRV.Get(),
-			surfaces ? surfaceSRV.Get() : nullptr, nullptr };
+			surfaces ? surfaceSRV.Get() : nullptr, nullptr, boundsSRV.Get() };
 		context->CSSetShader(shader.Get(), nullptr, 0);
-		context->CSSetShaderResources(0, 8, srvs);
+		context->CSSetShaderResources(0, 9, srvs);
 		context->CSSetSamplers(0, 1, sampler.GetAddressOf());
 		context->CSSetConstantBuffers(0, 1, cb.GetAddressOf());
 		context->CSSetUnorderedAccessViews(0, 4, uavs, nullptr);
 		context->Dispatch(N / 8, N / 8, 1);
 		ID3D11UnorderedAccessView* nullUAVs[4]{};
-		ID3D11ShaderResourceView* nullSRVs[8]{};
+		ID3D11ShaderResourceView* nullSRVs[9]{};
 		context->CSSetUnorderedAccessViews(0, 4, nullUAVs, nullptr);
-		context->CSSetShaderResources(0, 8, nullSRVs);
+		context->CSSetShaderResources(0, 9, nullSRVs);
 		height.Swap(nextHeight);
 		heightSRV.Swap(nextHeightSRV);
 		heightUAV.Swap(nextHeightUAV);
