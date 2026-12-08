@@ -344,6 +344,78 @@ namespace Tessellation
 			return out;
 		}
 
+		float ComputeFrustumDisplaceBound()
+		{
+			// Profile overrides can scale up to ParseResponse's caps (depth 8.0, rim 4.0);
+			// use those conservative bounds so custom Profiles/Surfaces.ini never exceed the hull box.
+			float maxDepthScale = 8.0f;
+			float maxRimScale = 4.0f;
+			for (const auto& r : Settings::surfaceResponse) {
+				maxDepthScale = std::max(maxDepthScale, std::max(r.depthScale, 0.0f));
+				maxRimScale = std::max(maxRimScale, std::max(r.rimScale, 0.0f));
+			}
+			const float weatherScale = Settings::enableWeather ?
+				std::max({ 1.0f, Settings::weatherSoftDepthScale, Settings::weatherFirmDepthScale }) : 1.0f;
+			const float objScale = Settings::enableObjectStamps ?
+				std::max(1.0f, Settings::objectStampDepthScale) : 1.0f;
+			const float snowRaise = (Settings::enableSnowRaise && Settings::snowRaiseHeight > 0.0f) ?
+				Settings::snowRaiseHeight : 0.0f;
+			const float snowTrench = snowRaise * std::max(0.0f, Settings::snowTrenchDepth);
+			const float heatMelt = (Settings::enableHeatSources && Settings::heatMeltsSnow) ?
+				(snowRaise * std::max(0.0f, Settings::heatMeltDepthScale) + std::max(0.0f, Settings::snowGroundBite)) : 0.0f;
+			const float maxBaseDepth = std::max({
+				std::abs(Settings::stampDepth) * maxDepthScale * weatherScale * objScale,
+				snowTrench,
+				heatMelt,
+				Settings::enableMagicImpacts ? std::abs(Settings::magicImpactDepth) : 0.0f,
+				Settings::enableShoutImpacts ? std::abs(Settings::shoutImpactDepth) : 0.0f,
+				Settings::enableExplosionImpacts ? std::abs(Settings::explosionImpactDepth) : 0.0f,
+				Settings::enableArrowImpacts ? std::abs(Settings::arrowImpactDepth) : 0.0f
+			});
+			const float churnGain = 1.0f + std::max({ 0.0f, Settings::stampChurn, Settings::snowStampChurn }) * 1.5f;
+			const float rimGain = 1.0f + std::max({ 0.0f, Settings::stampRimNoise, Settings::snowStampRimNoise }) * 1.5f;
+			const float maxRim = maxBaseDepth * std::max(0.0f, Settings::stampRimHeight) * maxRimScale * rimGain;
+			const float debugExtra = std::abs(Settings::debugWorldZOffset) +
+				std::abs(Settings::debugWaveAmplitude) + std::abs(Settings::staticProbeOffset);
+			return std::max(256.0f, snowRaise + maxBaseDepth * churnGain + maxRim + debugExtra + 128.0f);
+		}
+
+		std::string EmitFrustumCull()
+		{
+			if (!Settings::tessellationFrustumCull) {
+				return {};
+			}
+			return std::format(
+				"static const float kFrustumDisplaceBound = {:.4f}f;\n"
+				"bool PatchOutsideFrustum(float3 p0, float3 p1, float3 p2)\n"
+				"{{\n"
+				"\tconst float3 pts[6] = {{\n"
+				"\t\tp0 + float3(0.0f, 0.0f, -kFrustumDisplaceBound),\n"
+				"\t\tp0 + float3(0.0f, 0.0f,  kFrustumDisplaceBound),\n"
+				"\t\tp1 + float3(0.0f, 0.0f, -kFrustumDisplaceBound),\n"
+				"\t\tp1 + float3(0.0f, 0.0f,  kFrustumDisplaceBound),\n"
+				"\t\tp2 + float3(0.0f, 0.0f, -kFrustumDisplaceBound),\n"
+				"\t\tp2 + float3(0.0f, 0.0f,  kFrustumDisplaceBound)\n"
+				"\t}};\n"
+				"\tuint outMask = 31u;\n"
+				"\t[unroll] for (int i = 0; i < 6; ++i) {{\n"
+				"\t\tconst float4 c = mul(CameraViewProj, float4(pts[i], 1.0f));\n"
+				"\t\tuint m = 0u;\n"
+				"\t\tif (c.w <= 0.0f) {{\n"
+				"\t\t\tm = 16u;\n"
+				"\t\t}} else {{\n"
+				"\t\t\tif (c.x < -c.w) m |= 1u;\n"
+				"\t\t\tif (c.x >  c.w) m |= 2u;\n"
+				"\t\t\tif (c.y < -c.w) m |= 4u;\n"
+				"\t\t\tif (c.y >  c.w) m |= 8u;\n"
+				"\t\t}}\n"
+				"\t\toutMask &= m;\n"
+				"\t}}\n"
+				"\treturn outMask != 0u;\n"
+				"}}\n\n",
+				ComputeFrustumDisplaceBound());
+		}
+
 		std::string EmitPatchConstants(bool a_tessellate, Mode a_mode = Mode::kLandscape)
 		{
 			std::string out =
@@ -354,16 +426,19 @@ namespace Tessellation
 				"};\n\n";
 
 			if (a_mode == Mode::kAuthoredSnow) {
-				return out + R"(
-PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
- PatchConstants o;
- float3 a=ReconstructWorld(patch[0].f0),b=ReconstructWorld(patch[1].f0),c=ReconstructWorld(patch[2].f0);
- o.edges[0]=MeshEdge(b,c); o.edges[1]=MeshEdge(c,a); o.edges[2]=MeshEdge(a,b);
- float inside=MeshDetail(max(length(b-a),max(length(c-a),length(c-b))),
-  min(a.xy,min(b.xy,c.xy))+CameraPosAdjust.xy,max(a.xy,max(b.xy,c.xy))+CameraPosAdjust.xy);
- o.inside=max(inside,max(o.edges[0],max(o.edges[1],o.edges[2]))); return o;
-}
-)";
+				out += EmitFrustumCull();
+				out += "PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {\n"
+					" PatchConstants o;\n"
+					" float3 a=ReconstructWorld(patch[0].f0),b=ReconstructWorld(patch[1].f0),c=ReconstructWorld(patch[2].f0);\n";
+				if (Settings::tessellationFrustumCull) {
+					out += " if (PatchOutsideFrustum(a, b, c)) { o.edges[0]=0; o.edges[1]=0; o.edges[2]=0; o.inside=0; return o; }\n";
+				}
+				out += " o.edges[0]=MeshEdge(b,c); o.edges[1]=MeshEdge(c,a); o.edges[2]=MeshEdge(a,b);\n"
+					" float inside=MeshDetail(max(length(b-a),max(length(c-a),length(c-b))),\n"
+					"  min(a.xy,min(b.xy,c.xy))+CameraPosAdjust.xy,max(a.xy,max(b.xy,c.xy))+CameraPosAdjust.xy);\n"
+					" o.inside=max(inside,max(o.edges[0],max(o.edges[1],o.edges[2]))); return o;\n"
+					"}\n";
+				return out;
 			}
 
 			if (!a_tessellate) {
@@ -395,13 +470,12 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 					"\tconst int2 cell = int2(floor(xy / kActivityCell)) & kActivityMask;\n"
 					"\treturn asfloat(FieldActivity.Load(int3(cell, 0)));\n"
 					"}}\n\n"
-					"float EdgeBound(float2 a, float2 b)\n"
+					"float EdgeBound(float2 a, float2 b, float actA, float actB)\n"
 					"{{\n"
-					"\tfloat m = ActivityAt(a);\n"
+					"\tfloat m = max(actA, actB);\n"
 					"\tm = max(m, ActivityAt(lerp(a, b, 0.25f)));\n"
 					"\tm = max(m, ActivityAt(lerp(a, b, 0.50f)));\n"
 					"\tm = max(m, ActivityAt(lerp(a, b, 0.75f)));\n"
-					"\tm = max(m, ActivityAt(b));\n"
 					"\treturn m;\n"
 					"}}\n\n",
 					Clipmap::kActivitySlot,
@@ -411,8 +485,10 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			}
 
 			if (Settings::useClipmap) {
+				out += bounded ?
+					"float EdgeFactor(float3 a, float3 b, float actA, float actB)\n" :
+					"float EdgeFactor(float3 a, float3 b)\n";
 				out +=
-					"float EdgeFactor(float3 a, float3 b)\n"
 					"{\n"
 					"\tconst float length2 = length(b - a);\n"
 					"\tconst float near    =\n"
@@ -428,7 +504,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				if (bounded) {
 					out +=
 						"\tconst float bound  = EdgeBound(\n"
-						"\t\ta.xy + CameraPosAdjust.xy, b.xy + CameraPosAdjust.xy);\n"
+						"\t\ta.xy + CameraPosAdjust.xy, b.xy + CameraPosAdjust.xy, actA, actB);\n"
 						"\tconst float active = saturate(bound / kBoundDepth);\n"
 						"\tconst float gated = BlanketDetail(length2, far, near,\n"
 						"\t\tkBlanketSpacing, kMaxTess, active);\n\n";
@@ -463,6 +539,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			}
 
 			if (a_mode == Mode::kBloodDecal) { out += PatchArea::source; }
+			if (a_mode == Mode::kLandscape || a_mode == Mode::kBloodDecal) { out += EmitFrustumCull(); }
 
 			out +=
 				"PatchConstants PatchConstantFn(InputPatch<CP, 3> patch)\n"
@@ -473,11 +550,32 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\tconst float3 p2 = ReconstructWorld(patch[2].f0);\n\n";
 
 			if (a_mode == Mode::kBloodDecal) { out += PatchArea::cull; }
+			if ((a_mode == Mode::kLandscape || a_mode == Mode::kBloodDecal) && Settings::tessellationFrustumCull) {
+				out +=
+					"\tif (PatchOutsideFrustum(p0, p1, p2)) {\n"
+					"\t\to.edges[0] = 0.0f;\n"
+					"\t\to.edges[1] = 0.0f;\n"
+					"\t\to.edges[2] = 0.0f;\n"
+					"\t\to.inside   = 0.0f;\n"
+					"\t\treturn o;\n"
+					"\t}\n\n";
+			}
 
+			if (bounded) {
+				out +=
+					"\tconst float a0 = ActivityAt(p0.xy + CameraPosAdjust.xy);\n"
+					"\tconst float a1 = ActivityAt(p1.xy + CameraPosAdjust.xy);\n"
+					"\tconst float a2 = ActivityAt(p2.xy + CameraPosAdjust.xy);\n"
+					"\to.edges[0] = EdgeFactor(p1, p2, a1, a2);\n"
+					"\to.edges[1] = EdgeFactor(p2, p0, a2, a0);\n"
+					"\to.edges[2] = EdgeFactor(p0, p1, a0, a1);\n";
+			} else {
+				out +=
+					"\to.edges[0] = EdgeFactor(p1, p2);\n"
+					"\to.edges[1] = EdgeFactor(p2, p0);\n"
+					"\to.edges[2] = EdgeFactor(p0, p1);\n";
+			}
 			out +=
-				"\to.edges[0] = EdgeFactor(p1, p2);\n"
-				"\to.edges[1] = EdgeFactor(p2, p0);\n"
-				"\to.edges[2] = EdgeFactor(p0, p1);\n"
 				"\to.inside   = max(o.edges[0], max(o.edges[1], o.edges[2]));\n"
 				"\treturn o;\n"
 				"}\n\n";
@@ -512,7 +610,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			return -1;
 		}
 
-		std::string EmitNormalRecompute(const Reflection::Signature& a_signature)
+		std::string EmitNormalRecompute(const Reflection::Signature& a_signature, Mode a_mode)
 		{
 			if (!Settings::recomputeNormals) {
 				return {};
@@ -526,22 +624,23 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				return {};
 			}
 
-			return std::format(
-				"\n\t\n"
+			const bool fastPath = a_mode == Mode::kLandscape && Settings::useClipmap &&
+				Settings::debugWaveAmplitude == 0.0f && Settings::debugWorldZOffset == 0.0f &&
+				Settings::staticProbeOffset == 0.0f;
+			const bool raising = Settings::enableSnowRaise && Settings::snowRaiseHeight > 0.0f;
+
+			const std::string body = std::format(
 				"\tconst float2 hNeighbour = float2(\n"
 				"\t\tSurfaceOffset(basePos + float3(kGradEps, 0.0f, 0.0f)),\n"
 				"\t\tSurfaceOffset(basePos + float3(0.0f, kGradEps, 0.0f)));\n"
 				"\tconst float2 fieldGrad = (hNeighbour - rise) / kGradEps;\n\n"
-
 				"\tif (dot(fieldGrad, fieldGrad) > kGradFlat * kGradFlat) {{\n"
 				"\t\tconst float3 T0 = float3(o.f{0}.x, o.f{1}.x, o.f{2}.x);\n"
 				"\t\tconst float3 B0 = float3(o.f{0}.y, o.f{1}.y, o.f{2}.y);\n"
 				"\t\tconst float3 N0 = normalize(float3(o.f{0}.z, o.f{1}.z, o.f{2}.z));\n\n"
-
 				"\t\tconst float nz = (abs(N0.z) < 1e-4f) ? (N0.z >= 0.0f ? 1e-4f : -1e-4f) : N0.z;\n"
 				"\t\tconst float2 grad = (-N0.xy / nz) + fieldGrad;\n"
 				"\t\tconst float3 N = normalize(float3(-grad, 1.0f));\n\n"
-
 				"\t\tconst float  handed = (dot(cross(N0, T0), B0) < 0.0f) ? -1.0f : 1.0f;\n"
 				"\t\tfloat3 T = T0 - N * dot(N, T0);\n"
 				"\t\tT = (dot(T, T) > 1e-8f) ? normalize(T) : normalize(cross(float3(0.0f, 1.0f, 0.0f), N));\n"
@@ -551,6 +650,31 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\t\to.f{2} = float3(T.z, B.z, N.z);\n"
 				"\t}}\n",
 				t0, t1, t2);
+
+			if (!fastPath) {
+				return "\n" + body;
+			}
+
+			const char* const outerWin = Clipmap::LevelCount() > 1 ? "Window1" : "Window";
+			std::string guard = std::format(
+				"\n\tconst float2 nxy0 = basePos.xy + CameraPosAdjust.xy;\n"
+				"\tconst float2 nxyX = (basePos.xy + float2(kGradEps, 0.0f)) + CameraPosAdjust.xy;\n"
+				"\tconst float2 nxyY = (basePos.xy + float2(0.0f, kGradEps)) + CameraPosAdjust.xy;\n"
+				"\tconst float2 nd0 = abs(nxy0 - {0}.xy);\n"
+				"\tconst float2 ndX = abs(nxyX - {0}.xy);\n"
+				"\tconst float2 ndY = abs(nxyY - {0}.xy);\n"
+				"\tbool needNormals = min(max(nd0.x, nd0.y), min(max(ndX.x, ndX.y), max(ndY.x, ndY.y))) <= {0}.w + 1e-2f;\n",
+				outerWin);
+			if (raising) {
+				guard +=
+					"\tif (!needNormals) {\n"
+					"\t\tconst float2 rd0 = abs(nxy0 - Window.xy);\n"
+					"\t\tconst float2 rdX = abs(nxyX - Window.xy);\n"
+					"\t\tconst float2 rdY = abs(nxyY - Window.xy);\n"
+					"\t\tneedNormals = min(max(rd0.x, rd0.y), min(max(rdX.x, rdX.y), max(rdY.x, rdY.y))) <= kRaiseFadeEnd + 1e-2f;\n"
+					"\t}\n";
+			}
+			return guard + "\t[branch] if (needNormals) {\n" + body + "\t}\n";
 		}
 
 		std::string EmitBlendWeights(const Reflection::Signature& a_signature)
@@ -570,26 +694,24 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\n\t\n"
 				"\tconst int revealLayer = (int)Material.x;\n"
 				"\tconst int snowLayer   = (int)Material.z;\n"
-				"\tif (revealLayer >= 0) {{\n"
+				"\tconst float blendFactor = saturate(-shift / Material.y) * Material.w;\n"
+				"\t[branch] if (revealLayer >= 0 && blendFactor > 0.0f) {{\n"
 				"\t\tconst float4 snowSel1 = float4(\n"
 				"\t\t\tsnowLayer == 0 ? 1.0f : 0.0f, snowLayer == 1 ? 1.0f : 0.0f,\n"
 				"\t\t\tsnowLayer == 2 ? 1.0f : 0.0f, snowLayer == 3 ? 1.0f : 0.0f);\n"
 				"\t\tconst float2 snowSel2 = float2(\n"
 				"\t\t\tsnowLayer == 4 ? 1.0f : 0.0f, snowLayer == 5 ? 1.0f : 0.0f);\n"
-
 				"\t\tconst float total = dot(o.f{0}, 1.0f) + o.f{1}.x + o.f{1}.y;\n"
 				"\t\tconst float snowW = dot(o.f{0}, snowSel1) + dot(o.f{1}.xy, snowSel2);\n"
 				"\t\tconst float snowFrac =\n"
 				"\t\t\tsnowLayer >= 0 ? saturate(snowW / max(total, 1e-4f)) : 1.0f;\n\n"
-				"\t\tconst float blendAmount =\n"
-				"\t\t\tsaturate(-shift / Material.y) * Material.w * snowFrac;\n"
+				"\t\tconst float blendAmount = blendFactor * snowFrac;\n"
 				"\t\tconst float4 target1 = float4(\n"
 				"\t\t\trevealLayer == 0 ? 1.0f : 0.0f, revealLayer == 1 ? 1.0f : 0.0f,\n"
 				"\t\t\trevealLayer == 2 ? 1.0f : 0.0f, revealLayer == 3 ? 1.0f : 0.0f);\n"
 				"\t\tconst float2 target2 = float2(\n"
 				"\t\t\trevealLayer == 4 ? 1.0f : 0.0f, revealLayer == 5 ? 1.0f : 0.0f);\n"
 				"\t\to.f{0} = lerp(o.f{0}, target1 * total, blendAmount);\n"
-
 				"\t\to.f{1}.xy = lerp(o.f{1}.xy, target2 * total, blendAmount);\n"
 				"\t}}\n",
 				w1, w2);
@@ -715,10 +837,10 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 						const int index = IndexOf(a_signature, "TEXCOORD", i);
 						tbn &= index >= 0 && a_signature.elements[index].hlslType == "float3";
 					}
-					if (tbn) { out += EmitNormalRecompute(a_signature); }
+					if (tbn) { out += EmitNormalRecompute(a_signature, a_mode); }
 				}
 				if (a_mode == Mode::kLandscape) {
-					out += EmitNormalRecompute(a_signature);
+					out += EmitNormalRecompute(a_signature, a_mode);
 					out += EmitBlendWeights(a_signature);
 
 					out += EmitFieldDebug(a_signature);
@@ -862,6 +984,8 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 		static_assert(sizeof(MaterialCB) % 16 == 0);
 
 		ID3D11Buffer* g_materialCB{ nullptr };
+		MaterialCB    g_lastMaterialCB{};
+		bool          g_materialCBValid{ false };
 
 		bool EnsureBuffer(ID3D11Buffer*& a_buffer, size_t a_size, const char* a_what)
 		{
@@ -890,8 +1014,12 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 		void BindMaterial(ID3D11DeviceContext* a_context, const DrawMaterial& a_material)
 		{
+			const bool existed = g_materialCB != nullptr;
 			if (!Settings::enableSurfaceMaterial || !EnsureBuffer(g_materialCB, sizeof(MaterialCB), "per-draw material")) {
 				return;
+			}
+			if (!existed) {
+				g_materialCBValid = false;
 			}
 
 			const bool forced = Settings::debugBlendLayer >= 0;
@@ -906,10 +1034,14 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			material.material[3] =
 				std::clamp(Settings::blendStrength * scale, 0.0f, 1.0f);
 
-			D3D11_MAPPED_SUBRESOURCE mapped{};
-			if (SUCCEEDED(a_context->Map(g_materialCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-				std::memcpy(mapped.pData, &material, sizeof(material));
-				a_context->Unmap(g_materialCB, 0);
+			if (!g_materialCBValid || std::memcmp(&g_lastMaterialCB, &material, sizeof(material)) != 0) {
+				D3D11_MAPPED_SUBRESOURCE mapped{};
+				if (SUCCEEDED(a_context->Map(g_materialCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+					std::memcpy(mapped.pData, &material, sizeof(material));
+					a_context->Unmap(g_materialCB, 0);
+					g_lastMaterialCB = material;
+					g_materialCBValid = true;
+				}
 			}
 
 			a_context->DSSetConstantBuffers(kMaterialSlot, 1, &g_materialCB);
@@ -1156,5 +1288,6 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			g_materialCB->Release();
 			g_materialCB = nullptr;
 		}
+		g_materialCBValid = false;
 	}
 }

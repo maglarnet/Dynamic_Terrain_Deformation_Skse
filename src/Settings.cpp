@@ -148,6 +148,8 @@ namespace Settings
 			terrainBlendingCompatibility = AsBool(value);
 		} else if (key == "TerrainBlendingCullBackfaces") {
 			terrainBlendingCullBackfaces = AsBool(value);
+		} else if (key == "TessellationFrustumCull") {
+			tessellationFrustumCull = AsBool(value);
 		} else if (key == "EnableDepthPass") {
 			enableDepthPass = AsBool(value);
 		} else if (key == "TessellationMaxFactor") {
