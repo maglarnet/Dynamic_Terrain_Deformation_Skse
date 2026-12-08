@@ -73,15 +73,15 @@ namespace Clipmap
 			float raise[4]{};
 
 			float raiseWindow[4]{};
-			float stampBounds[kMaxStamps][4]{};
 
 			float stampSurface[kMaxStamps][4]{};
 			float meshSnow[4]{};
 		};
 		static_assert(sizeof(ParamsCB) % 16 == 0);
-		static_assert(offsetof(ParamsCB, stampBounds) == (4 * kMaxStamps + 8) * 16);
-		static_assert(offsetof(ParamsCB, stampSurface) == (5 * kMaxStamps + 8) * 16);
-		static_assert(sizeof(ParamsCB) == (6 * kMaxStamps + 9) * 16);
+		static_assert(offsetof(ParamsCB, stampSurface) == (4 * kMaxStamps + 8) * 16);
+		static_assert(sizeof(ParamsCB) == (5 * kMaxStamps + 9) * 16);
+
+		constexpr UINT kStampBoundsSlot = 8;
 
 		ID3D11Texture2D*           g_texture[kMaxLevels]{};
 		ID3D11Texture2D* g_nextField{};
@@ -111,6 +111,8 @@ namespace Clipmap
 		ID3D11ComputeShader*       g_updateCS{ nullptr };
 		ID3D11Buffer*              g_paramsCB{ nullptr };
 		ID3D11Buffer*              g_windowCB{ nullptr };
+		ID3D11Buffer*              g_stampBoundsBuf{ nullptr };
+		ID3D11ShaderResourceView*  g_stampBoundsSRV{ nullptr };
 		bool                       g_failed{ false };
 
 		int32_t g_prevWindowX[kMaxLevels]{};
@@ -130,7 +132,7 @@ namespace Clipmap
 				_context->CSGetShader(&_shader, nullptr, nullptr);
 				_context->CSGetConstantBuffers(0, 1, &_cb);
 				_context->CSGetUnorderedAccessViews(0, 4, _uav);
-				_context->CSGetShaderResources(0, 8, _srv);
+				_context->CSGetShaderResources(0, 9, _srv);
 				_context->CSGetSamplers(0, 1, &_sampler);
 			}
 
@@ -141,7 +143,7 @@ namespace Clipmap
 				_context->CSSetShader(_shader, nullptr, 0);
 				_context->CSSetConstantBuffers(0, 1, &_cb);
 				_context->CSSetUnorderedAccessViews(0, 4, _uav, noOffset);
-				_context->CSSetShaderResources(0, 8, _srv);
+				_context->CSSetShaderResources(0, 9, _srv);
 				_context->CSSetSamplers(0, 1, &_sampler);
 
 				if (_shader) {
@@ -171,7 +173,7 @@ namespace Clipmap
 		private:
 			ID3D11DeviceContext*       _context;
 
-			ID3D11ShaderResourceView*  _srv[8]{};
+			ID3D11ShaderResourceView*  _srv[9]{};
 			ID3D11SamplerState*        _sampler{ nullptr };
 			ID3D11ComputeShader*       _shader{ nullptr };
 			ID3D11Buffer*              _cb{ nullptr };
@@ -865,7 +867,8 @@ namespace Clipmap
 				});
 
 			size_t dataCount = 0;
-			std::unordered_set<RE::FormID> dataActors;
+			static std::unordered_set<RE::FormID> dataActors;
+			dataActors.clear();
 			for (const auto& actor : actors) {
 				if (Settings::enableSnowHeightVariable && dataCount < 128 &&
 					anchor.GetSquaredDistance(actor->GetPosition()) <= maxDistanceSq &&
@@ -984,7 +987,8 @@ namespace Clipmap
 
 	bool Ready()
 	{
-		return g_nextFieldSRV && g_nextFieldUAV && g_srv[0] && g_uav[0] && g_sampler && g_updateCS && g_paramsCB && g_windowCB;
+		return g_nextFieldSRV && g_nextFieldUAV && g_srv[0] && g_uav[0] && g_sampler && g_updateCS && g_paramsCB && g_windowCB &&
+			g_stampBoundsBuf && g_stampBoundsSRV;
 	}
 
 	bool Initialize()
@@ -1037,6 +1041,25 @@ namespace Clipmap
 			return fail("CreateBuffer (window) failed");
 		}
 
+		D3D11_BUFFER_DESC boundsDesc{};
+		boundsDesc.ByteWidth = kMaxStamps * 4 * sizeof(float);
+		boundsDesc.Usage = D3D11_USAGE_DYNAMIC;
+		boundsDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		boundsDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		boundsDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		boundsDesc.StructureByteStride = 4 * sizeof(float);
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC boundsView{};
+		boundsView.Format = DXGI_FORMAT_UNKNOWN;
+		boundsView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+		boundsView.Buffer.FirstElement = 0;
+		boundsView.Buffer.NumElements = kMaxStamps;
+
+		if (FAILED(device->CreateBuffer(&boundsDesc, nullptr, &g_stampBoundsBuf)) ||
+			FAILED(device->CreateShaderResourceView(g_stampBoundsBuf, &boundsView, &g_stampBoundsSRV))) {
+			return fail("CreateBuffer (stamp bounds) failed");
+		}
+
 		if (!CompileUpdateShader(device)) {
 			return fail("update shader unavailable");
 		}
@@ -1066,6 +1089,8 @@ namespace Clipmap
 		drop(g_nextFieldUAV);
 		drop(g_nextFieldSRV);
 		drop(g_nextField);
+		drop(g_stampBoundsSRV);
+		drop(g_stampBoundsBuf);
 		drop(g_windowCB);
 		drop(g_paramsCB);
 		drop(g_updateCS);
@@ -1196,9 +1221,19 @@ namespace Clipmap
 			params.stampSurface[i][2] = stamps[i].slopeY;
 			params.stampSurface[i][3] = static_cast<float>(stamps[i].surface);
 		}
-		FillStampBounds(params, count);
+		float stampBounds[kMaxStamps][4]{};
+		FillStampBounds(params, count, stampBounds);
 
 		auto* context = globals::d3d::context;
+
+		{
+			D3D11_MAPPED_SUBRESOURCE boundsMap{};
+			if (FAILED(context->Map(g_stampBoundsBuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &boundsMap))) {
+				return;
+			}
+			std::memcpy(boundsMap.pData, stampBounds, sizeof(stampBounds));
+			context->Unmap(g_stampBoundsBuf, 0);
+		}
 
 		const bool surfaces = PrepareSurfaces(context, levels);
 		params.meshSnow[0] = surfaces ? 1.0f : 0.0f;
@@ -1274,6 +1309,7 @@ namespace Clipmap
 				params.raise[3] = 0.0f;
 			}
 			context->CSSetShaderResources(3, 2, floorMaps);
+			context->CSSetShaderResources(kStampBoundsSlot, 1, &g_stampBoundsSRV);
 
 			context->CSSetSamplers(0, 1, &g_sampler);
 			context->CSSetShader(g_updateCS, nullptr, 0);
@@ -1359,6 +1395,7 @@ namespace Clipmap
 
 			ID3D11ShaderResourceView* nullFloor[2] = { nullptr, nullptr };
 			context->CSSetShaderResources(3, 2, nullFloor);
+			context->CSSetShaderResources(kStampBoundsSlot, 1, nullFloor);
 
 			Profiler::GpuEnd();
 		}

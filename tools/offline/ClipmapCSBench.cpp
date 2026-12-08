@@ -53,11 +53,20 @@ namespace
 		float snowRim[4]{};
 		float raise[4]{};
 		float raiseWindow[4]{};
-		float stampBounds[kStamps][4]{};
+		float stampSurface[kStamps][4]{};
+		float meshSnow[4]{};
 	};
 	static_assert(sizeof(Params) % 16 == 0);
-	static_assert(offsetof(Params, stampBounds) == (4 * kStamps + 8) * 16);
-	static_assert(sizeof(Params) == (5 * kStamps + 8) * 16);
+	static_assert(offsetof(Params, stampSurface) == (4 * kStamps + 8) * 16);
+	static_assert(sizeof(Params) == (5 * kStamps + 9) * 16);
+
+	constexpr UINT kStampBoundsSlot = 8;
+
+	struct Frame
+	{
+		Params level[kLevels];
+		float  stampBounds[kStamps][4]{};
+	};
 
 	void Require(bool a_ok, const std::string& a_message)
 	{
@@ -131,6 +140,15 @@ namespace
 			a_source.replace(at, from.size(), to);
 			++replaced;
 		}
+		if (replaced == 0) {
+			const std::string fromAt = "= Field[at";
+			const std::string toAt = "= FieldBefore[at";
+			for (size_t at = a_source.find(fromAt); at != std::string::npos;
+				 at = a_source.find(fromAt, at + toAt.size())) {
+				a_source.replace(at, fromAt.size(), toAt);
+				++replaced;
+			}
+		}
 		Require(replaced == 4, "expected the four repose neighbour reads");
 
 		const std::string field = "RWTexture2D<float> Field : register(u0);";
@@ -179,11 +197,21 @@ namespace
 		D3D11_SHADER_BUFFER_DESC desc{};
 		Check(buffer->GetDesc(&desc), "Params layout");
 		Require(desc.Size == sizeof(Params), "Params CPU/HLSL size mismatch");
-		D3D11_SHADER_VARIABLE_DESC bounds{};
-		Check(buffer->GetVariableByName("StampBounds")->GetDesc(&bounds), "StampBounds layout");
-		Require(bounds.StartOffset == offsetof(Params, stampBounds) &&
-			bounds.Size == sizeof(Params::stampBounds), "StampBounds CPU/HLSL layout mismatch");
-		std::puts("PASS CPU/HLSL Params size and StampBounds offset");
+		D3D11_SHADER_VARIABLE_DESC surface{};
+		Check(buffer->GetVariableByName("StampSurface")->GetDesc(&surface), "StampSurface layout");
+		Require(surface.StartOffset == offsetof(Params, stampSurface) &&
+			surface.Size == sizeof(Params::stampSurface), "StampSurface CPU/HLSL layout mismatch");
+		D3D11_SHADER_VARIABLE_DESC stale{};
+		Require(FAILED(buffer->GetVariableByName("StampBounds")->GetDesc(&stale)),
+			"StampBounds is still a Params member");
+		D3D11_SHADER_INPUT_BIND_DESC bind{};
+		Check(reflection->GetResourceBindingDescByName("StampBounds", &bind), "StampBounds binding");
+		Require(bind.Type == D3D_SIT_STRUCTURED && bind.BindPoint == kStampBoundsSlot && bind.BindCount == 1,
+			"StampBounds is not a StructuredBuffer at t8");
+		D3D11_SHADER_BUFFER_DESC element{};
+		Check(reflection->GetConstantBufferByName("StampBounds")->GetDesc(&element), "StampBounds element");
+		Require(element.Size == sizeof(float[4]), "StampBounds element stride mismatch");
+		std::puts("PASS CPU/HLSL Params size, StampSurface offset, StampBounds StructuredBuffer at t8");
 	}
 
 	struct Level
@@ -245,6 +273,22 @@ namespace
 			cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 			cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 			Check(_device->CreateBuffer(&cbDesc, nullptr, &_params), "CreateBuffer");
+
+			D3D11_BUFFER_DESC boundsDesc{};
+			boundsDesc.ByteWidth = sizeof(Frame::stampBounds);
+			boundsDesc.Usage = D3D11_USAGE_DYNAMIC;
+			boundsDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			boundsDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+			boundsDesc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			boundsDesc.StructureByteStride = sizeof(float[4]);
+			Check(_device->CreateBuffer(&boundsDesc, nullptr, &_stampBounds), "CreateBuffer (stamp bounds)");
+			D3D11_SHADER_RESOURCE_VIEW_DESC boundsView{};
+			boundsView.Format = DXGI_FORMAT_UNKNOWN;
+			boundsView.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			boundsView.Buffer.FirstElement = 0;
+			boundsView.Buffer.NumElements = kStamps;
+			Check(_device->CreateShaderResourceView(_stampBounds.Get(), &boundsView, &_stampBoundsSRV),
+				"stamp bounds SRV");
 
 			_readField = Staging(kTexels, DXGI_FORMAT_R32_FLOAT);
 			_readDecay = Staging(kTexels, DXGI_FORMAT_R8G8_UNORM);
@@ -321,9 +365,17 @@ namespace
 			}
 		}
 
-		void Update(Side& a_side, const Params (&a_levels)[kLevels], bool a_withoutRace)
+		void Update(Side& a_side, const Frame& a_frame, bool a_withoutRace)
 		{
 			const UINT noOffset[3] = { static_cast<UINT>(-1), static_cast<UINT>(-1), static_cast<UINT>(-1) };
+			const auto& a_levels = a_frame.level;
+
+			D3D11_MAPPED_SUBRESOURCE boundsMap{};
+			Check(_context->Map(_stampBounds.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &boundsMap), "Map stamp bounds");
+			std::memcpy(boundsMap.pData, a_frame.stampBounds, sizeof(a_frame.stampBounds));
+			_context->Unmap(_stampBounds.Get(), 0);
+			ID3D11ShaderResourceView* bounds = _stampBoundsSRV.Get();
+			_context->CSSetShaderResources(kStampBoundsSlot, 1, &bounds);
 
 			ID3D11ShaderResourceView* shape = _shape.Get();
 			_context->CSSetShaderResources(0, 1, &shape);
@@ -377,15 +429,15 @@ namespace
 					target.fieldUAV.Swap(a_side.beforeUAV);
 				}
 			}
-			ID3D11ShaderResourceView* nullSRVs[5] = {};
-			_context->CSSetShaderResources(0, 5, nullSRVs);
+			ID3D11ShaderResourceView* nullSRVs[kStampBoundsSlot + 1] = {};
+			_context->CSSetShaderResources(0, kStampBoundsSlot + 1, nullSRVs);
 		}
 
-		double TimedUpdate(Side& a_side, const Params (&a_levels)[kLevels], bool snapshot = false)
+		double TimedUpdate(Side& a_side, const Frame& a_frame, bool snapshot = false)
 		{
 			_context->Begin(_disjoint.Get());
 			_context->End(_start.Get());
-			Update(a_side, a_levels, snapshot);
+			Update(a_side, a_frame, snapshot);
 			_context->End(_end.Get());
 			_context->End(_disjoint.Get());
 
@@ -467,6 +519,8 @@ namespace
 		ComPtr<ID3D11ShaderResourceView> _meshCap;
 		ComPtr<ID3D11SamplerState>       _sampler;
 		ComPtr<ID3D11Buffer>             _params;
+		ComPtr<ID3D11Buffer>             _stampBounds;
+		ComPtr<ID3D11ShaderResourceView> _stampBoundsSRV;
 		ComPtr<ID3D11Texture2D>          _readField;
 		ComPtr<ID3D11Texture2D>          _readDecay;
 		ComPtr<ID3D11Texture2D>          _readDecay16;
@@ -502,8 +556,9 @@ namespace
 			RandomSettings();
 		}
 
-		void Next(Params (&a_levels)[kLevels], Coverage& a_coverage)
+		void Next(Frame& a_frame, Coverage& a_coverage)
 		{
+			auto& a_levels = a_frame.level;
 			Move(a_coverage);
 
 			if (++_frame % 12 == 0 || Chance(0.04f)) {
@@ -578,7 +633,7 @@ namespace
 					}
 				}
 			}
-			Clipmap::FillStampBounds(p, static_cast<uint32_t>(count));
+			Clipmap::FillStampBounds(p, static_cast<uint32_t>(count), a_frame.stampBounds);
 
 			for (uint32_t i = 0; i < kLevels; ++i) {
 				const uint32_t level = kLevels - 1 - i;
@@ -840,7 +895,7 @@ namespace
 		int      differing = 0;
 		size_t   worstTexels = 0;
 		for (int frame = 0; frame < a_frames; ++frame) {
-			Params levels[kLevels];
+			Frame levels;
 			scenario.Next(levels, coverage);
 			a_gpu.Update(a_one, levels, a_withoutRace);
 			a_gpu.Update(a_two, levels, a_withoutRace);
@@ -864,8 +919,9 @@ namespace
 		return differing;
 	}
 
-	void TimingParams(int a_count, int a_mode, Params (&a_levels)[kLevels])
+	void TimingParams(int a_count, int a_mode, Frame& a_frame)
 	{
+		auto& a_levels = a_frame.level;
 		const float  px = 20000.3f;
 		const float  py = -35000.7f;
 		std::mt19937 rng(1234u + static_cast<uint32_t>(a_count * 3 + a_mode));
@@ -930,7 +986,7 @@ namespace
 			p.stampShape[i][2] = halfWidth;
 			p.stampShape[i][3] = 1.0f;
 		}
-		Clipmap::FillStampBounds(p, static_cast<uint32_t>(a_count));
+		Clipmap::FillStampBounds(p, static_cast<uint32_t>(a_count), a_frame.stampBounds);
 		for (uint32_t level = 0; level < kLevels; ++level) {
 			const float cell = Clipmap::CellSizeFor(level);
 			a_levels[level] = p;
@@ -969,7 +1025,7 @@ namespace
 		std::vector<double> times[std::size(cases)][2];
 		for (int round = 0; round < kRounds; ++round) {
 			for (size_t c = 0; c < std::size(cases); ++c) {
-				Params levels[kLevels];
+				Frame levels;
 				TimingParams(cases[c].count, cases[c].mode, levels);
 				for (int which = 0; which < 2; ++which) {
 					Side& side = (round + which) % 2 ? a_new : a_old;
