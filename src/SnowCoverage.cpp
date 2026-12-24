@@ -278,7 +278,7 @@ namespace SnowCoverage
 			probe.z = landZ;
 			const auto ground = Surfaces::GroundAt(probe);
 			const uint8_t coverage = ground.type == Surfaces::Type::kSnow ? 255 : 0;
-			if (Settings::logSnowCoverage && g_coverage[index] != coverage) {
+			if (Settings::logSnowCoverage && g_everFilled && g_coverage[index] != coverage) {
 				static uint32_t nearLines = 0;
 				const float distance = std::hypot(probe.x - position.x, probe.y - position.y);
 				if (distance < 1536.0f && nearLines < 64) {

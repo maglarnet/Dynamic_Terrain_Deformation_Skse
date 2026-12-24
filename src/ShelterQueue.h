@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 
@@ -135,8 +136,9 @@ namespace ShelterQueue
 		template <class Probe>
 		void Update(uint32_t a_cells, uint32_t a_rush, uint32_t a_near, uint32_t a_nearRefresh, uint32_t& a_owed, Probe&& a_probe)
 		{
-			const uint32_t asked = Run(a_cells - std::min(a_cells / 8, a_owed), a_cells * a_rush, a_near, a_probe);
-			const uint32_t again = std::min(a_cells - std::min(asked, a_cells), a_owed);
+			const uint32_t kept = std::min(a_cells / 8, a_owed);
+			const uint32_t asked = Run(a_cells - kept, a_cells * a_rush - kept, a_near, a_probe);
+			const uint32_t again = std::min(std::max(a_cells - std::min(asked, a_cells), kept), a_owed);
 			Refresh(again, a_nearRefresh, a_probe);
 			a_owed -= again;
 		}
@@ -155,7 +157,7 @@ namespace ShelterQueue
 
 		static float Length(const Offset& a_at)
 		{
-			return std::sqrt(static_cast<float>(a_at.x * a_at.x + a_at.y * a_at.y));
+			return static_cast<float>(std::max(std::abs(a_at.x), std::abs(a_at.y)));
 		}
 
 		static const std::array<Offset, kTotal>& Order()
@@ -169,7 +171,8 @@ namespace ShelterQueue
 					}
 				}
 				std::stable_sort(out->begin(), out->end(), [](const Offset& a_a, const Offset& a_b) {
-					return a_a.x * a_a.x + a_a.y * a_a.y < a_b.x * a_b.x + a_b.y * a_b.y;
+					const float a = Length(a_a), b = Length(a_b);
+					return a != b ? a < b : a_a.x * a_a.x + a_a.y * a_a.y < a_b.x * a_b.x + a_b.y * a_b.y;
 				});
 				return out;
 			}();

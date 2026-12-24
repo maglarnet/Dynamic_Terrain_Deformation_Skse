@@ -78,9 +78,13 @@ namespace Shelter
 		std::vector<ShelterProbe::LandCell> g_landCache;
 		ShelterProbe::Clock g_probeClock;
 
-		constexpr float kNearReach = 2048.0f;
-		constexpr float kNearRefreshReach = 1024.0f;
-		constexpr uint32_t kNearRush = 4;
+		constexpr float kCapFadeStart = kWorldSize * 0.39f;
+		constexpr float kCapFadeEnd = kWorldSize * 0.47f;
+
+		constexpr float kNearReach = kCapFadeEnd + kTexelSize;
+		constexpr float kNearRefreshReach = 896.0f;
+		constexpr uint32_t kFillRush = 4;
+		constexpr uint32_t kMoveRush = 2;
 
 		enum class Fill { kNone, kNear, kAll };
 		Fill g_fill{ Fill::kNone };
@@ -95,8 +99,8 @@ namespace Shelter
 
 		bool g_allocated{ false };
 
-		constexpr std::array<float, 5> kRings{ 256.0f, 512.0f, 1024.0f, 2048.0f, 3195.0f };
-		constexpr float kNearLine = 1536.0f;
+		constexpr std::array<float, 5> kRings{ 512.0f, 1024.0f, 2048.0f, kCapFadeStart, kCapFadeEnd };
+		constexpr uint32_t kLinesPerReport = 24;
 		struct Changes
 		{
 			std::array<uint32_t, kRings.size() + 1> entered{}, refreshed{}, roads{};
@@ -106,6 +110,11 @@ namespace Shelter
 		uint32_t g_changeLines{};
 		bool g_rayHitActor{};
 		const RE::hkpCollidable* g_capObject{};
+
+		float Reach(float a_dx, float a_dy)
+		{
+			return std::max(std::abs(a_dx), std::abs(a_dy));
+		}
 
 		size_t RingOf(float a_distance)
 		{
@@ -136,7 +145,8 @@ namespace Shelter
 		{
 			if (!Settings::logSnowCoverage) { return; }
 			(a_entered ? g_changes.entered : g_changes.refreshed)[RingOf(a_distance)]++;
-			if (a_distance < kNearLine && g_changeLines < 256) {
+			const bool filling = a_entered && g_fill == Fill::kNear;
+			if (a_distance < kNearReach && !filling && g_changeLines < kLinesPerReport) {
 				++g_changeLines;
 				logger::info("Shelter near change: {} {} to {} on {}, {:.0f} units from the player at ({:.0f}, {:.0f}); ray {}",
 					a_kind, static_cast<int>(a_from), static_cast<int>(a_to), a_entered ? "a new cell" : "a refresh", a_distance,
@@ -325,9 +335,9 @@ namespace Shelter
 				++g_revision;
 				g_capDirty = true;
 				if (Settings::logSnowCoverage) {
-					const float distance = std::hypot(static_cast<float>(x - g_centreCellX), static_cast<float>(y - g_centreCellY)) * kTexelSize;
+					const float distance = Reach(static_cast<float>(x - g_centreCellX), static_cast<float>(y - g_centreCellY)) * kTexelSize;
 					g_changes.roads[RingOf(distance)]++;
-					if (distance < kNearLine && g_changeLines < 256) {
+					if (distance < kNearReach && g_fill != Fill::kNear && g_changeLines < kLinesPerReport) {
 						++g_changeLines;
 						logger::info("Shelter near change: road found by {}, share {}, {:.0f} units from the player at ({:.0f}, {:.0f}); snow clears at once",
 							a_via, static_cast<int>(coverage), distance, (x + 0.5f) * kTexelSize, (y + 0.5f) * kTexelSize);
@@ -576,7 +586,6 @@ namespace Shelter
 		std::fill(g_roadRetryAt.begin(), g_roadRetryAt.end(), 0.0);
 		g_roadCandidates.clear();
 		g_roadCursor = 0; g_roadScanAt = 0; g_roadHavePosition = false;
-		g_changeLines = 0;
 
 		g_dirty = true;
 		g_capDirty = true;
@@ -648,10 +657,8 @@ namespace Shelter
 		if (Clipmap::GetWindow(centreX, centreY, halfExtent)) {
 			const float reach = std::max(std::fabs(a_worldX - centreX),
 				std::fabs(a_worldY - centreY));
-			const float start = kWorldSize * 0.39f;
-			const float end = kWorldSize * 0.47f;
 			const float release =
-				std::clamp((reach - start) / std::max(end - start, 1e-3f), 0.0f, 1.0f);
+				std::clamp((reach - kCapFadeStart) / (kCapFadeEnd - kCapFadeStart), 0.0f, 1.0f);
 			cap = cap + (1.0f - cap) * release;
 		}
 
@@ -789,7 +796,7 @@ namespace Shelter
 				if (known) { return ShelterQueue::Result::kDone; }
 			}
 
-			const float distance = std::hypot(at.x - position.x, at.y - position.y);
+			const float distance = Reach(at.x - position.x, at.y - position.y);
 			if (g_raw[index] != sample.roof) {
 				NoteChange("roof", !known, distance, g_raw[index], sample.roof, at, sample.roofObject);
 				g_raw[index] = sample.roof;
@@ -822,7 +829,7 @@ namespace Shelter
 		g_refreshOwed = std::min(g_refreshOwed + refresh.cells, total);
 		if (refresh.due) { g_window.Retry(); }
 
-		g_window.Update(cells, kNearRush, nearCells, nearRefreshCells, g_refreshOwed, probe);
+		g_window.Update(cells, g_fill == Fill::kNear ? kFillRush : kMoveRush, nearCells, nearRefreshCells, g_refreshOwed, probe);
 
 		if (g_fill == Fill::kNear && g_window.Reached(nearCells)) {
 			g_fill = Fill::kAll;
@@ -890,12 +897,23 @@ namespace Shelter
 			if (Settings::logSnowCoverage) {
 				logger::info("Shelter transitions: {} rays, {} roof target changes, {} cap target changes; blending={}",
 					reportedRays, roofChanges, capChanges, g_transition);
-				logger::info("Shelter changes under 256/512/1024/2048/3195/further units: new cells {}, refreshes {}, roads {}; rays stopped by an actor {}",
+				logger::info("Shelter changes under 512/1024/2048/{:.0f}/{:.0f}/further units: new cells {}, refreshes {}, roads {}; rays stopped by an actor {}",
+					kCapFadeStart, kCapFadeEnd,
 					RingCounts(g_changes.entered), RingCounts(g_changes.refreshed), RingCounts(g_changes.roads), g_changes.actors);
+				uint32_t fading = 0;
+				for (int32_t y = baseY; y < baseY + static_cast<int32_t>(kTexels); ++y) {
+					for (int32_t x = baseX; x < baseX + static_cast<int32_t>(kTexels); ++x) {
+						const float reach = Reach(static_cast<float>(x - g_centreCellX), static_cast<float>(y - g_centreCellY)) * kTexelSize;
+						fading += reach > kCapFadeStart && reach < kCapFadeEnd && g_cap[Window::Index(x, y)] < 255;
+					}
+				}
+				logger::info("Shelter distance fade: {} covered cells between {:.0f} and {:.0f} units, where snow sinks off floors and rocks as they come nearer",
+					fading, kCapFadeStart, kCapFadeEnd);
 				logger::info("Shelter queue: {}", std::isfinite(g_nearestQueued) ?
 					std::format("nearest unchecked ground {:.0f} units away", g_nearestQueued) :
 					std::string("never behind"));
 				g_changes = {};
+				g_changeLines = 0;
 			}
 			g_nearestQueued = std::numeric_limits<float>::infinity();
 			reportedRays = roofChanges = capChanges = 0;

@@ -676,8 +676,10 @@ void TestShelterQueue()
 	using Window = ShelterQueue::Window<128>;
 	constexpr uint32_t total = Window::kTotal;
 	constexpr float texel = 64.0f;
-	const auto nearCells = Window::CellsWithin(2048.0f / texel), nearRefresh = Window::CellsWithin(1024.0f / texel);
-	Require(Window::CellsWithin(0) == 1 && Window::CellsWithin(1) == 5 && Window::CellsWithin(1000) == total, "Ranks must count cells by distance");
+	constexpr float shown = 8192.0f * 0.47f;
+	const auto nearCells = Window::CellsWithin(shown / texel + 1.0f), nearRefresh = Window::CellsWithin(896.0f / texel);
+	Require(Window::CellsWithin(0) == 1 && Window::CellsWithin(1) == 9 && Window::CellsWithin(1000) == total, "Ranks must count cells by distance");
+	Require(nearCells == 123 * 123 && nearRefresh == 29 * 29, "The nearest cells must fill the square the shaders show and one cell more, corners too");
 
 	for (const int fps : { 25, 30, 38, 60, 144, 300 }) {
 		ShelterQueue::Allowance allowance;
@@ -690,7 +692,7 @@ void TestShelterQueue()
 		"A stall brings at most three steps' work, invalid time none");
 
 	const auto distance = [](int32_t x, int32_t y, int32_t cx, int32_t cy) {
-		return std::hypot(static_cast<float>(x - cx), static_cast<float>(y - cy));
+		return static_cast<float>(std::max(std::abs(x - cx), std::abs(y - cy)));
 	};
 	auto window = std::make_unique<Window>();
 	uint32_t entered = 0;
@@ -746,7 +748,7 @@ void TestShelterQueue()
 	window->Refresh(total * 4, nearRefresh, [&](uint32_t i, int32_t x, int32_t y, bool known) {
 		Require(known, "Only known ground is refreshed");
 		++visits[i];
-		close += distance(x, y, 0, 0) <= 16.0f;
+		close += distance(x, y, 0, 0) <= 14.0f;
 		return Result::kDone;
 	});
 	Require(close == total && std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n >= 3; }), "A quarter of the refresh goes round the near ground, the rest round all other");
@@ -756,51 +758,68 @@ void TestShelterQueue()
 	window->Run(nearCells, nearCells, 0, [](uint32_t, int32_t, int32_t, bool) { return Result::kDone; });
 	std::fill(visits.begin(), visits.end(), 0u);
 	window->Refresh(nearRefresh, nearRefresh, [&](uint32_t i, int32_t x, int32_t y, bool) {
-		Require(distance(x, y, 0, 0) <= 16.0f, "While ground is queued the refresh stays near the player");
+		Require(distance(x, y, 0, 0) <= 14.0f, "While ground is queued the refresh stays near the player");
 		++visits[i];
 		return Result::kDone;
 	});
 	Require(std::count(visits.begin(), visits.end(), 1u) == nearRefresh, "The near refresh must reach each near cell once a round");
 
-	const auto play = [&](int fps, float speed, float heading, float seconds, float& nearAt, float& allAt) {
+	window->Forget();
+	window->Move(0, 0, enter);
+	uint32_t refreshed = 0, filling = 0, due = 1000;
+	while (!window->Reached(nearCells)) {
+		uint32_t asked = 0;
+		const uint32_t before = refreshed;
+		window->Update(24, 4, nearCells, nearRefresh, due, [&](uint32_t, int32_t, int32_t, bool known) { ++asked; refreshed += known; return Result::kDone; });
+		Require(asked <= 96 && refreshed - before <= 3, "The rush must keep to its budget, the refresh's share included");
+		++filling;
+	}
+	Require(refreshed + 3 * 24 >= filling * 3 && due + 3 * filling >= 1000, "The refresh must keep its share while near ground is filled in");
+
+	const auto play = [&](int fps, float speed, float heading, float seconds, float& nearAt, float& allAt, uint32_t& most) {
 		auto field = std::make_unique<Window>();
 		ShelterQueue::Allowance allowance;
 		ShelterProbe::Clock clock;
 		uint32_t owed = 0;
 		float x = 1000.0f, y = -3000.0f, closest = std::numeric_limits<float>::infinity();
 		nearAt = allAt = -1;
-		const auto done = [](uint32_t, int32_t, int32_t, bool) { return Result::kDone; };
+		uint32_t asked = 0;
+		const auto done = [&](uint32_t, int32_t, int32_t, bool) { ++asked; return Result::kDone; };
 		for (int frame = 0; frame < static_cast<int>(seconds * fps); ++frame) {
+			asked = 0;
 			if (allAt >= 0) {
 				x += std::cos(heading) * speed / fps;
 				y += std::sin(heading) * speed / fps;
 			}
 			field->Move(static_cast<int32_t>(std::floor(x / texel)), static_cast<int32_t>(std::floor(y / texel)), [](uint32_t, uint32_t) {});
 			owed = std::min(owed + clock.Advance(1.0f / fps, 16, total).cells, total);
-			field->Update(allowance.Take(1.0 / fps, 24), 4, nearCells, nearRefresh, owed, done);
+			field->Update(allowance.Take(1.0 / fps, 24), nearAt < 0 ? 4 : 2, nearCells, nearRefresh, owed, done);
 			const float now = static_cast<float>(frame + 1) / fps;
 			if (nearAt < 0 && field->Reached(nearCells)) { nearAt = now; }
 			if (allAt < 0) {
 				if (field->Reached(total)) { allAt = now; }
 			} else {
 				closest = std::min(closest, field->NearestQueued() * texel);
+				most = std::max(most, asked);
+				Require(asked <= 2 * (1440u / fps + 1), "Moving may at most double the probing");
 			}
 		}
 		return closest;
 	};
 	for (const int fps : { 25, 30, 38, 60, 144 }) {
 		float closest[3], nearAt = 0, allAt = 0;
+		uint32_t most[3]{};
 		constexpr float speeds[3]{ 370, 500, 750 };
 		for (int s = 0; s < 3; ++s) {
 			closest[s] = std::numeric_limits<float>::infinity();
 			for (const float heading : { 0.0f, 0.785f, 2.2f }) {
-				closest[s] = std::min(closest[s], play(fps, speeds[s], heading, 40, nearAt, allAt));
+				closest[s] = std::min(closest[s], play(fps, speeds[s], heading, 40, nearAt, allAt, most[s]));
 			}
 		}
-		Require(closest[0] > 3850 && closest[1] > 3195 && closest[2] > 2048, "Moving must not outrun the probing near the player");
-		Require(nearAt > 0 && nearAt < 0.8f && allAt < 14, "A load must be probed near the player first");
-		std::printf("PASS shelter queue at %d FPS: nearest queued ground %.0f running, %.0f sprinting, %.0f riding; after a load 2048 units known in %.2f s, all in %.1f s\n",
-			fps, closest[0], closest[1], closest[2], nearAt, allAt);
+		Require(closest[0] > shown && closest[1] > shown && closest[2] > shown, "Moving must never show ground that is not probed");
+		Require(nearAt > 0 && nearAt < 3.0f && allAt < 6, "A load must be probed near the player first");
+		std::printf("PASS shelter queue at %d FPS: nearest queued ground %.0f running, %.0f sprinting, %.0f riding; most cells in a frame %u, %u, %u; after a load the %.0f units that show known in %.2f s, all in %.1f s\n",
+			fps, closest[0], closest[1], closest[2], most[0], most[1], most[2], shown, nearAt, allAt);
 	}
 	std::puts("PASS shelter queue: order, budget, moves, recheck, missing land and refresh");
 }
