@@ -537,6 +537,8 @@ namespace Profiler
 
 			for (const auto& [scope, name] : {
 				std::pair{ CpuScope::kShelterUpload, "Shelter upload CPU" },
+				std::pair{ CpuScope::kSceneWalk, "Height map walk CPU" },
+				std::pair{ CpuScope::kSceneDraw, "Height map draw CPU" },
 				std::pair{ CpuScope::kGatherHandoff, "Gather handoff CPU" },
 				std::pair{ CpuScope::kObjectScan, "Object scan CPU" },
 				std::pair{ CpuScope::kShaderPrepare, "Shader prepare CPU" },

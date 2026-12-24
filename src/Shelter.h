@@ -11,8 +11,8 @@ struct ID3D11ShaderResourceView;
 namespace Shelter
 {
 
-	inline constexpr uint32_t kTexels = 128;
-	inline constexpr float    kWorldSize = 8192.0f;
+	inline constexpr uint32_t kTexels = 256;
+	inline constexpr float    kWorldSize = 16384.0f;
 	inline constexpr float    kTexelSize = kWorldSize / static_cast<float>(kTexels);
 
 	static_assert(kTexelSize == 64.0f,
@@ -44,4 +44,7 @@ namespace Shelter
 	uint32_t CombineCoverage(const uint8_t* source, uint8_t* output, int32_t baseX, int32_t baseY);
 
 	float CapAt(float a_worldX, float a_worldY);
+
+	float CapFadeStart();
+	float CapFadeEnd();
 }

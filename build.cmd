@@ -63,6 +63,10 @@ if exist "%BUILD%\AuthoredSnowTest.exe" (
     "%BUILD%\AuthoredSnowTest.exe" || exit /b 1
 )
 
+if exist "%BUILD%\SnowHeightMapTest.exe" (
+    "%BUILD%\SnowHeightMapTest.exe" || exit /b 1
+)
+
 if exist "%BUILD%\ShaderRegistryTest.exe" (
     "%BUILD%\ShaderRegistryTest.exe" || exit /b 1
 )

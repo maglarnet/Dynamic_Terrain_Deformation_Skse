@@ -204,14 +204,9 @@ namespace Tessellation
 							"Texture2D<float> SnowMeshCapMap : register(t{0});\n"
 							"SamplerState     SnowMeshCapSampler : register(s{1});\n\n"
 							"static const float kMeshCapWorldSize = {2:.4f}f;\n"
-							"static const float kMeshCapTexels    = {3:.1f}f;\n"
-							"static const float kMeshCapFadeStart = {4:.4f}f;\n"
-							"static const float kMeshCapFadeEnd   = {5:.4f}f;\n\n",
+							"static const float kMeshCapTexels    = {3:.1f}f;\n\n",
 							Shelter::kSlot, Shelter::kSamplerSlot, Shelter::kWorldSize,
-							static_cast<float>(Shelter::kTexels),
-
-							Shelter::kWorldSize * 0.39f,
-							Shelter::kWorldSize * 0.47f);
+							static_cast<float>(Shelter::kTexels));
 					}
 				}
 
@@ -258,8 +253,8 @@ namespace Tessellation
 							"\t\tSnowMeshCapSampler, cuv, 0.0f);\n\n"
 
 							"\tcap = lerp(cap, 1.0f, saturate(\n"
-							"\t\t(reach - kMeshCapFadeStart) /\n"
-							"\t\tmax(kMeshCapFadeEnd - kMeshCapFadeStart, 1e-3f)));\n\n"
+							"\t\t(reach - Raise.y) /\n"
+							"\t\tmax(Raise.z - Raise.y, 1e-3f)));\n\n"
 
 							"\tlift = min(lift, cap * kRaiseHeight);\n\n";
 					}

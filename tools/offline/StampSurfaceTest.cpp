@@ -58,7 +58,7 @@ struct Params
 	float raiseWindow[4]{ 0, 0, 1.0e6f, 2.0e6f };
 	float stampBounds[Clipmap::kMaxStamps][4]{};
 	float stampSurface[Clipmap::kMaxStamps][4]{};
-	float meshSnow[4]{};
+	float meshSnow[4]{ 0, 0, 7700.0f, 7936.0f };
 	Params()
 	{
 		stamps[0][2] = 5;
@@ -696,7 +696,7 @@ void TestShelterQueue()
 	};
 	auto window = std::make_unique<Window>();
 	uint32_t entered = 0;
-	const auto enter = [&](uint32_t, uint32_t) { ++entered; };
+	const auto enter = [&](uint32_t, float) { ++entered; };
 	Require(window->Move(-70, 200, enter) && entered == total && !window->Move(-70, 200, enter), "A first window is all new; the same cell is no move");
 	float last = 0;
 	std::vector<unsigned> visits(total);
@@ -718,7 +718,7 @@ void TestShelterQueue()
 		"Every cell must be probed once, and then none be queued");
 
 	entered = 0;
-	window->Move(-69, 201, [&](uint32_t, uint32_t rank) { ++entered; Require(rank >= nearCells, "A step must bring in ground at the edge only"); });
+	window->Move(-69, 201, [&](uint32_t, float away) { ++entered; Require(away >= 63, "A step must bring in ground at the edge only"); });
 	Require(entered == 255, "A diagonal step brings in one row and one column");
 	entered = 0;
 	window->Recheck();
@@ -777,7 +777,9 @@ void TestShelterQueue()
 	Require(refreshed + 3 * 24 >= filling * 3 && due + 3 * filling >= 1000, "The refresh must keep its share while near ground is filled in");
 
 	const auto play = [&](int fps, float speed, float heading, float seconds, float& nearAt, float& allAt, uint32_t& most) {
-		auto field = std::make_unique<Window>();
+		using Field = ShelterQueue::Window<256>;
+		auto field = std::make_unique<Field>();
+		field->Start(false, Field::CellsWithin(63));
 		ShelterQueue::Allowance allowance;
 		ShelterProbe::Clock clock;
 		uint32_t owed = 0;
@@ -791,7 +793,7 @@ void TestShelterQueue()
 				x += std::cos(heading) * speed / fps;
 				y += std::sin(heading) * speed / fps;
 			}
-			field->Move(static_cast<int32_t>(std::floor(x / texel)), static_cast<int32_t>(std::floor(y / texel)), [](uint32_t, uint32_t) {});
+			field->Move(static_cast<int32_t>(std::floor(x / texel)), static_cast<int32_t>(std::floor(y / texel)), [](uint32_t, float) {});
 			owed = std::min(owed + clock.Advance(1.0f / fps, 16, total).cells, total);
 			field->Update(allowance.Take(1.0 / fps, 24), nearAt < 0 ? 4 : 2, nearCells, nearRefresh, owed, done);
 			const float now = static_cast<float>(frame + 1) / fps;
@@ -994,24 +996,27 @@ void CheckBoxFilter(bool timing)
 	}
 }
 
+template <uint32_t S>
 __declspec(noinline) float OldShelterLookup(const uint8_t* roof, int32_t cx, int32_t cy, int32_t x, int32_t y)
 {
-	if (!roof || std::abs(x - cx) >= 64 || std::abs(y - cy) >= 64) { return 0.0f; }
-	return static_cast<float>(roof[(static_cast<uint32_t>(y) & 127) * 128 + (static_cast<uint32_t>(x) & 127)]) * (1.0f / 255.0f);
+	if (!roof || std::abs(x - cx) >= static_cast<int32_t>(S / 2) || std::abs(y - cy) >= static_cast<int32_t>(S / 2)) { return 0.0f; }
+	return static_cast<float>(roof[(static_cast<uint32_t>(y) & (S - 1)) * S + (static_cast<uint32_t>(x) & (S - 1))]) * (1.0f / 255.0f);
 }
+template <uint32_t S>
 __declspec(noinline) void OldCoverageCombine(const uint8_t* src, uint8_t* dst, int32_t bx, int32_t by,
 	const uint8_t* roof, int32_t cx, int32_t cy)
 {
 	for (uint32_t i = 0; i < 256 * 256; ++i) {
 		const int32_t x = bx + static_cast<int32_t>(((i & 255) - static_cast<uint32_t>(bx)) & 255);
 		const int32_t y = by + static_cast<int32_t>(((i / 256) - static_cast<uint32_t>(by)) & 255);
-		const float open = 1.0f - OldShelterLookup(roof, cx, cy, x, y);
+		const float open = 1.0f - OldShelterLookup<S>(roof, cx, cy, x, y);
 		dst[i] = static_cast<uint8_t>(static_cast<float>(src[i]) * open);
 	}
 }
+template <uint32_t S>
 void CheckCoverageCombine(bool timing)
 {
-	std::vector<uint8_t> src(256 * 256), roof(128 * 128), old(src.size()), result(src.size(), 173);
+	std::vector<uint8_t> src(256 * 256), roof(S * S), old(src.size()), result(src.size(), 173);
 	std::mt19937 rng(20260927);
 	for (auto& v : src) { v = static_cast<uint8_t>(rng()); }
 	for (auto& v : roof) { v = static_cast<uint8_t>(rng()); }
@@ -1022,10 +1027,10 @@ void CheckCoverageCombine(bool timing)
 			for (int dy : offsets) {
 				const int cx = centre + dx, cy = -centre + dy;
 				const uint8_t* view = cases % 7 == 0 ? nullptr : roof.data();
-				OldCoverageCombine(src.data(), old.data(), centre - 128, -centre - 128, view, cx, cy);
-				const auto count = CoverageShelter::Combine<256,128>(src.data(), result.data(), centre - 128, -centre - 128, view, cx, cy);
+				OldCoverageCombine<S>(src.data(), old.data(), centre - 128, -centre - 128, view, cx, cy);
+				const auto count = CoverageShelter::Combine<256, S>(src.data(), result.data(), centre - 128, -centre - 128, view, cx, cy);
 				Require(old == result, "Coverage overlap changed map bytes");
-				Require(count <= 127 * 127 && (view || count == 0), "Coverage overlap exceeded valid interior");
+				Require(count <= (S - 1) * (S - 1) && (view || count == 0), "Coverage overlap exceeded valid interior");
 				++cases;
 			}
 		}
@@ -1041,11 +1046,11 @@ void CheckCoverageCombine(bool timing)
 			}
 			Require(std::all_of(seen.begin(), seen.end(), [](bool v) { return v; }), "Coverage test missed a byte value");
 		}
-		OldCoverageCombine(src.data(), old.data(), -128, -128, roof.data(), 0, 0);
-		CoverageShelter::Combine<256,128>(src.data(), result.data(), -128, -128, roof.data(), 0, 0);
+		OldCoverageCombine<S>(src.data(), old.data(), -128, -128, roof.data(), 0, 0);
+		CoverageShelter::Combine<256, S>(src.data(), result.data(), -128, -128, roof.data(), 0, 0);
 		Require(old == result, "Coverage scaling rounding differs");
 	}
-	std::printf("PASS coverage combine: %u moving/wrapped/negative/disabled windows, byte-pair rounding and stale-output replacement\n", cases);
+	std::printf("PASS coverage combine at %u: %u moving/wrapped/negative/disabled windows, byte-pair rounding and stale-output replacement\n", S, cases);
 	if (!timing) { return; }
 	for (auto& v : src) { v = static_cast<uint8_t>(rng()); }
 	for (auto& v : roof) { v = static_cast<uint8_t>(rng()); }
@@ -1058,8 +1063,8 @@ void CheckCoverageCombine(bool timing)
 				const unsigned which = (round + order) % 2;
 				const auto start = std::chrono::steady_clock::now();
 				for (unsigned k = 0; k < 80; ++k) {
-					if (which) { CoverageShelter::Combine<256,128>(src.data(), result.data(), -128, -128, view, cx, 0); }
-					else { OldCoverageCombine(src.data(), result.data(), -128, -128, view, cx, 0); }
+					if (which) { CoverageShelter::Combine<256, S>(src.data(), result.data(), -128, -128, view, cx, 0); }
+					else { OldCoverageCombine<S>(src.data(), result.data(), -128, -128, view, cx, 0); }
 					sums[which] += result[k * 7919 % result.size()];
 				}
 				const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 80;
@@ -1087,7 +1092,8 @@ int main(int argc, char** argv)
 {
 	try {
 		const bool combineTiming = argc > 1 && std::string_view(argv[1]) == "--combine-bench";
-		CheckCoverageCombine(combineTiming);
+		CheckCoverageCombine<128>(combineTiming);
+		CheckCoverageCombine<256>(combineTiming);
 		if (combineTiming) { return 0; }
 		const bool filterTiming = argc > 1 && std::string_view(argv[1]) == "--filter-bench";
 		CheckBoxFilter<16>(false);

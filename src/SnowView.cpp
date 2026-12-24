@@ -41,8 +41,8 @@ extern "C" __declspec(dllexport) bool NMN_DT_GetSnowView(NMN_DT_SnowView* a_view
 	a_view->cap = Settings::shelterMeshCap ? Shelter::View() : nullptr;
 	a_view->capWorldSize = Shelter::kWorldSize;
 	a_view->capTexels = Shelter::kTexels;
-	a_view->capFadeStart = Shelter::kWorldSize * 0.39f;
-	a_view->capFadeEnd = Shelter::kWorldSize * 0.47f;
+	a_view->capFadeStart = Shelter::CapFadeStart();
+	a_view->capFadeEnd = Shelter::CapFadeEnd();
 
 	a_view->raiseHeight = Settings::snowRaiseHeight;
 	a_view->raiseScale = Weather::RaiseScale();

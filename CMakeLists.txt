@@ -22,12 +22,14 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/Clipmap.cpp
     src/Globals.cpp
     src/HeatSources.cpp
+    src/HeightCapture.cpp
     src/MagicImpacts.cpp
     src/Hooks.cpp
     src/ObjectStamps.cpp
     src/Profiler.cpp
     src/ShaderReflection.cpp
     src/ShaderRegistry.cpp
+    src/SceneCapture.cpp
     src/Shelter.cpp
     src/SnowCoverage.cpp
     src/SnowSparkle.cpp
@@ -101,6 +103,11 @@ if(BUILD_OFFLINE_TOOLS)
     )
     target_compile_features(ShaderRegistryTest PRIVATE cxx_std_23)
     target_link_libraries(ShaderRegistryTest PRIVATE minhook d3d11.lib d3dcompiler.lib dxguid.lib)
+
+    add_executable(SnowHeightMapTest tools/offline/SnowHeightMapTest.cpp src/HeightCapture.cpp)
+    target_include_directories(SnowHeightMapTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(SnowHeightMapTest PRIVATE cxx_std_23)
+    target_link_libraries(SnowHeightMapTest PRIVATE d3d11.lib d3dcompiler.lib)
 
     add_executable(StampSurfaceTest tools/offline/StampSurfaceTest.cpp)
     add_executable(TerrainProcessingGuardTest tools/offline/TerrainProcessingGuardTest.cpp)

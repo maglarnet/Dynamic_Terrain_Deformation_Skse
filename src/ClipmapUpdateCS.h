@@ -175,8 +175,8 @@ float SnowBlanket(float2 worldXY)
 
 		float cap = SnowMeshCapMap.SampleLevel(FieldSampler, cuv, 0.0f);
 		cap = lerp(cap, 1.0f, saturate(
-			(reach - kMeshCapFadeStart) /
-			max(kMeshCapFadeEnd - kMeshCapFadeStart, 1e-3f)));
+			(reach - MeshSnow.z) /
+			max(MeshSnow.w - MeshSnow.z, 1e-3f)));
 
 		lift = min(lift, cap * Raise.x);
 	}
@@ -505,15 +505,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID,
 				"static const float kCoverageWorldSize = {:.4f}f;\n"
 				"static const float kCoverageTexels    = {:.1f}f;\n"
 				"static const float kMeshCapWorldSize  = {:.4f}f;\n"
-				"static const float kMeshCapTexels     = {:.1f}f;\n"
-
-				"static const float kMeshCapFadeStart  = {:.4f}f;\n"
-				"static const float kMeshCapFadeEnd    = {:.4f}f;\n",
+				"static const float kMeshCapTexels     = {:.1f}f;\n",
 				kActivityRatio / 8, kActivityRatio / 8,
 				kActivityTexels - 1, kActivityTexels - 1,
 				SnowCoverage::kWorldSize, static_cast<float>(SnowCoverage::kTexels),
-				Shelter::kWorldSize, static_cast<float>(Shelter::kTexels),
-				Shelter::kWorldSize * 0.39f, Shelter::kWorldSize * 0.47f) +
+				Shelter::kWorldSize, static_cast<float>(Shelter::kTexels)) +
 			MeshSnowSurface::hlsl + kUpdateShader;
 	}
 }

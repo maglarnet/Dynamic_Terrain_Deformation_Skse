@@ -78,6 +78,8 @@ namespace Profiler
 
 		kShelter,
 		kShelterUpload,
+		kSceneWalk,
+		kSceneDraw,
 		kObjectScan,
 		kShaderPrepare,
 		kMagicImpacts,

@@ -294,6 +294,8 @@ namespace Settings
 			roadSnowSeamTexels = static_cast<int>(Clamped(key, AsFloat(key, value, 1), 0.0f, 8.0f));
 		} else if (key == "ShelterFloorTolerance") {
 			shelterFloorTolerance = Clamped(key, AsFloat(key, value, 8.0f), 1.0f, 512.0f);
+		} else if (key == "SnowHeightMap") {
+			snowHeightMap = AsBool(value);
 		} else if (key == "ShelterSeamTexels") {
 			shelterSeamTexels = static_cast<int>(
 				Clamped(key, AsFloat(key, value, 1), 0.0f,

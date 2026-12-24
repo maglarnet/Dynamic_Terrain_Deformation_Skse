@@ -1203,6 +1203,8 @@ namespace Clipmap
 		const bool surfaces = PrepareSurfaces(context, levels);
 		params.meshSnow[0] = surfaces ? 1.0f : 0.0f;
 		params.meshSnow[1] = Settings::meshSnowHeightBand;
+		params.meshSnow[2] = Shelter::CapFadeStart();
+		params.meshSnow[3] = Shelter::CapFadeEnd();
 
 		{
 
@@ -1223,6 +1225,8 @@ namespace Clipmap
 			}
 
 			window.raise[0] = Weather::RaiseScale();
+			window.raise[1] = Shelter::CapFadeStart();
+			window.raise[2] = Shelter::CapFadeEnd();
 
 			{
 				const bool floored = Settings::snowGroundFloor && Settings::enableSnowRaise &&
