@@ -579,7 +579,7 @@ namespace Profiler
 				count(Count::kShelterFadeVisited), count(Count::kShelterFadeFull));
 			logger::info("  Coverage work     avg {:.1f} land queries/frame, {:.1f} misses/frame, {:.1f} cells pending/frame",
 				count(Count::kCoverageLandQueries), count(Count::kCoverageLandMisses), count(Count::kCoveragePending));
-			logger::info("  Shelter probes    avg {:.1f} land queries/frame, {:.1f} misses/frame, {:.1f} rays/frame | peak {} queries/frame | limit {}",
+			logger::info("  Shelter probes    avg {:.1f} land queries/frame, {:.1f} misses/frame, {:.1f} rays/frame | peak {} queries/frame | budget {} rays/60Hz step",
 				count(Count::kShelterLandAttempts), count(Count::kShelterLandMisses),
 				count(Count::kShelterRays), g_shelterProbePeak, std::max(Settings::shelterBudget, 1));
 			logger::info("  Shelter cache     avg {:.1f} successful heights reused/frame | refresh {} cells/60Hz step, batched at 4 Hz",

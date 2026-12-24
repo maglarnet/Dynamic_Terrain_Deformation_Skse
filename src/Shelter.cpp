@@ -14,13 +14,17 @@
 #include "Settings.h"
 #include "ShelterTransition.h"
 #include "ShelterFadeCells.h"
-#include "ShelterScan.h"
+#include "ShelterQueue.h"
 #include "ShelterProbeCache.h"
 #include "RoadSnowMask.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <format>
+#include <limits>
+#include <string>
 #include <vector>
 #include <atomic>
 #include <unordered_set>
@@ -65,14 +69,23 @@ namespace Shelter
 		bool                      g_capUploadPending{ false };
 		std::atomic<bool>          g_resetRequested{ false };
 
-		std::vector<int32_t> g_filledX;
-		std::vector<int32_t> g_filledY;
-
-		uint32_t g_cursor{ 0 };
-		uint32_t g_ageCursor{ 0 };
+		using Window = ShelterQueue::Window<kTexels>;
+		using Steady = std::chrono::steady_clock;
+		Window g_window;
+		ShelterQueue::Allowance g_allowance;
+		uint32_t g_refreshOwed{ 0 };
+		Steady::time_point g_lastUpdate{};
 		std::vector<ShelterProbe::LandCell> g_landCache;
 		ShelterProbe::Clock g_probeClock;
-		bool g_probeSettled{ false };
+
+		constexpr float kNearReach = 2048.0f;
+		constexpr float kNearRefreshReach = 1024.0f;
+		constexpr uint32_t kNearRush = 4;
+
+		enum class Fill { kNone, kNear, kAll };
+		Fill g_fill{ Fill::kNone };
+		Steady::time_point g_fillStarted{};
+		float g_nearestQueued{ std::numeric_limits<float>::infinity() };
 
 		int32_t  g_centreCellX{ 0 };
 		int32_t  g_centreCellY{ 0 };
@@ -81,6 +94,55 @@ namespace Shelter
 		uint32_t g_revision{ 1 };
 
 		bool g_allocated{ false };
+
+		constexpr std::array<float, 5> kRings{ 256.0f, 512.0f, 1024.0f, 2048.0f, 3195.0f };
+		constexpr float kNearLine = 1536.0f;
+		struct Changes
+		{
+			std::array<uint32_t, kRings.size() + 1> entered{}, refreshed{}, roads{};
+			uint32_t actors{};
+		};
+		Changes g_changes;
+		uint32_t g_changeLines{};
+		bool g_rayHitActor{};
+		const RE::hkpCollidable* g_capObject{};
+
+		size_t RingOf(float a_distance)
+		{
+			for (size_t i = 0; i < kRings.size(); ++i) {
+				if (a_distance < kRings[i]) { return i; }
+			}
+			return kRings.size();
+		}
+
+		std::string RingCounts(const std::array<uint32_t, kRings.size() + 1>& a_counts)
+		{
+			return std::format("{}/{}/{}/{}/{}/{}", a_counts[0], a_counts[1], a_counts[2], a_counts[3], a_counts[4], a_counts[5]);
+		}
+
+		std::string Describe(const RE::hkpCollidable* a_object)
+		{
+			if (!a_object) { return "nothing"; }
+			auto* ref = RE::TESHavokUtilities::FindCollidableRef(*a_object);
+			auto* base = ref ? ref->GetBaseObject() : nullptr;
+			auto* stat = base ? base->As<RE::TESObjectSTAT>() : nullptr;
+			const char* path = stat ? stat->GetModel() : nullptr;
+			return std::format("layer {} ref {:08X} base {:08X} {}", static_cast<int>(a_object->GetCollisionLayer()),
+				ref ? ref->GetFormID() : 0, base ? base->GetFormID() : 0, path ? path : "");
+		}
+
+		void NoteChange(const char* a_kind, bool a_entered, float a_distance, uint8_t a_from, uint8_t a_to,
+			const RE::NiPoint3& a_at, const RE::hkpCollidable* a_object)
+		{
+			if (!Settings::logSnowCoverage) { return; }
+			(a_entered ? g_changes.entered : g_changes.refreshed)[RingOf(a_distance)]++;
+			if (a_distance < kNearLine && g_changeLines < 256) {
+				++g_changeLines;
+				logger::info("Shelter near change: {} {} to {} on {}, {:.0f} units from the player at ({:.0f}, {:.0f}); ray {}",
+					a_kind, static_cast<int>(a_from), static_cast<int>(a_to), a_entered ? "a new cell" : "a refresh", a_distance,
+					a_at.x, a_at.y, Describe(a_object));
+			}
+		}
 
 		void Allocate()
 		{
@@ -105,8 +167,6 @@ namespace Shelter
 			g_roofVisible.assign(total, 0);
 			g_capVisible.assign(total, 255);
 			g_rowSums.assign(total, 0);
-			g_filledX.assign(total, -0x40000000);
-			g_filledY.assign(total, -0x40000000);
 			g_landCache.assign(total, {});
 			g_allocated = true;
 		}
@@ -141,7 +201,11 @@ namespace Shelter
 			pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
 
 			a_tes->Pick(pick);
-			if (!pick.rayOutput.HasHit() || IsActorHit(pick.rayOutput.rootCollidable)) {
+			if (!pick.rayOutput.HasHit()) {
+				return -1.0f;
+			}
+			if (IsActorHit(pick.rayOutput.rootCollidable)) {
+				g_rayHitActor = true;
 				return -1.0f;
 			}
 			if (a_hitObject) { *a_hitObject = pick.rayOutput.rootCollidable; }
@@ -150,11 +214,11 @@ namespace Shelter
 				(a_toAbove - a_fromAbove) * std::clamp(pick.rayOutput.hitFraction, 0.0f, 1.0f);
 		}
 
-		bool Occluded(RE::TES* a_tes, float a_worldX, float a_worldY, float a_landZ)
+		bool Occluded(RE::TES* a_tes, float a_worldX, float a_worldY, float a_landZ, const RE::hkpCollidable** a_hitObject = nullptr)
 		{
 			const float low = std::max(Settings::shelterClearance, 1.0f);
 			return RayHeight(a_tes, a_worldX, a_worldY, a_landZ, low,
-					   low + std::max(Settings::shelterHeight, 1.0f)) >= 0.0f;
+					   low + std::max(Settings::shelterHeight, 1.0f), a_hitObject) >= 0.0f;
 		}
 
 		uint8_t CapFor(RE::TES* a_tes, float a_worldX, float a_worldY, float a_landZ, bool& a_road)
@@ -167,6 +231,7 @@ namespace Shelter
 			const RE::hkpCollidable* object = nullptr;
 			const float hit = RayHeight(a_tes, a_worldX, a_worldY, a_landZ, high,
 				Settings::excludeRoadSnow ? 0.0f : low, &object);
+			g_capObject = object;
 			a_road = false;
 			if (Settings::excludeRoadSnow && object &&
 				(object->GetCollisionLayer() == RE::COL_LAYER::kStatic ||
@@ -195,7 +260,7 @@ namespace Shelter
 
 		uint8_t RoadCoverage(RE::TES* a_tes, int32_t a_cellX, int32_t a_cellY, float a_landZ, uint32_t& a_rays)
 		{
-			uint32_t hits = 1;
+			uint32_t hits = 1, points = 1;
 			for (const float ox : { 0.25f, 0.75f }) {
 				for (const float oy : { 0.25f, 0.75f }) {
 					const RE::NiPoint3 at{ (static_cast<float>(a_cellX) + ox) * kTexelSize,
@@ -203,19 +268,71 @@ namespace Shelter
 					float landZ = a_landZ;
 					if (!a_tes->GetLandHeight(at, landZ)) { landZ = a_landZ; }
 					bool road = false;
+					g_rayHitActor = false;
 					CapFor(a_tes, at.x, at.y, landZ, road);
 					++a_rays;
+					if (g_rayHitActor) { continue; }
+					++points;
 					hits += road ? 1u : 0u;
 				}
 			}
-			return static_cast<uint8_t>((hits * 255u + 2u) / 5u);
+			return static_cast<uint8_t>((hits * 255u + points / 2u) / points);
 		}
 
-		void RememberRoad(int32_t x, int32_t y, uint8_t coverage)
+		struct Sample
+		{
+			uint8_t roof{}, cap{ 255 };
+			bool road{}, blocked{};
+			const RE::hkpCollidable *roofObject{}, *capObject{};
+		};
+
+		Sample SampleAt(RE::TES* a_tes, float a_worldX, float a_worldY, float a_landZ, bool a_caps, uint32_t& a_rays)
+		{
+			Sample out;
+			g_rayHitActor = false;
+			out.roof = Occluded(a_tes, a_worldX, a_worldY, a_landZ, &out.roofObject) ? 255 : 0;
+			++a_rays;
+			if (a_caps) {
+				out.cap = CapFor(a_tes, a_worldX, a_worldY, a_landZ, out.road);
+				out.capObject = g_capObject;
+				++a_rays;
+			}
+			out.blocked = g_rayHitActor;
+			return out;
+		}
+
+		Sample SampleCell(RE::TES* a_tes, int32_t a_cellX, int32_t a_cellY, float a_landZ, bool a_caps, bool a_known, uint32_t& a_rays)
+		{
+			const auto centre = SampleAt(a_tes, (static_cast<float>(a_cellX) + 0.5f) * kTexelSize,
+				(static_cast<float>(a_cellY) + 0.5f) * kTexelSize, a_landZ, a_caps, a_rays);
+			if (!centre.blocked || a_known) { return centre; }
+			for (const float ox : { 0.25f, 0.75f }) {
+				for (const float oy : { 0.25f, 0.75f }) {
+					const RE::NiPoint3 at{ (static_cast<float>(a_cellX) + ox) * kTexelSize,
+						(static_cast<float>(a_cellY) + oy) * kTexelSize, a_landZ };
+					float landZ = a_landZ;
+					if (!a_tes->GetLandHeight(at, landZ)) { landZ = a_landZ; }
+					const auto beside = SampleAt(a_tes, at.x, at.y, landZ, a_caps, a_rays);
+					if (!beside.blocked) { return beside; }
+				}
+			}
+			return centre;
+		}
+
+		void RememberRoad(int32_t x, int32_t y, uint8_t coverage, const char* a_via)
 		{
 			if (g_roadCache.Add(x, y, coverage)) {
 				++g_revision;
 				g_capDirty = true;
+				if (Settings::logSnowCoverage) {
+					const float distance = std::hypot(static_cast<float>(x - g_centreCellX), static_cast<float>(y - g_centreCellY)) * kTexelSize;
+					g_changes.roads[RingOf(distance)]++;
+					if (distance < kNearLine && g_changeLines < 256) {
+						++g_changeLines;
+						logger::info("Shelter near change: road found by {}, share {}, {:.0f} units from the player at ({:.0f}, {:.0f}); snow clears at once",
+							a_via, static_cast<int>(coverage), distance, (x + 0.5f) * kTexelSize, (y + 0.5f) * kTexelSize);
+					}
+				}
 			}
 		}
 
@@ -293,7 +410,7 @@ namespace Shelter
 				bool road = false;
 				CapFor(tes, probe.x, probe.y, landZ, road); ++rays;
 				g_roadRetryAt[i] = g_probeClock.now + 2.0;
-				if (road) { RememberRoad(cell.x, cell.y, RoadCoverage(tes, cell.x, cell.y, landZ, rays)); }
+				if (road) { RememberRoad(cell.x, cell.y, RoadCoverage(tes, cell.x, cell.y, landZ, rays), "the road scan"); }
 			}
 			Profiler::Tally(Profiler::Count::kShelterRays, rays);
 		}
@@ -431,11 +548,10 @@ namespace Shelter
 		g_raw.clear();
 		g_smooth.clear();
 		g_rowSums.clear();
-		g_filledX.clear();
-		g_filledY.clear();
+		g_window.Forget();
+		g_fill = Fill::kNone;
 		g_landCache.clear();
 		g_probeClock = {};
-		g_probeSettled = false;
 		g_allocated = false;
 		g_haveCentre = false;
 		g_dirty = false;
@@ -449,26 +565,20 @@ namespace Shelter
 			return;
 		}
 
-		std::fill(g_filledX.begin(), g_filledX.end(), -0x40000000);
-		std::fill(g_filledY.begin(), g_filledY.end(), -0x40000000);
-		g_cursor = 0;
-		g_ageCursor = 0;
+		g_window.Recheck();
+		g_refreshOwed = 0;
+		g_fill = Fill::kNear;
+		g_fillStarted = Steady::now();
 		std::fill(g_landCache.begin(), g_landCache.end(), ShelterProbe::LandCell{});
 		g_probeClock = {};
-		g_probeSettled = false;
 
-		std::fill(g_cap.begin(), g_cap.end(), static_cast<uint8_t>(255));
-		std::fill(g_roads.begin(), g_roads.end(), uint8_t{0});
-		g_roadCache.Reset();
 		std::fill(g_roadLand.begin(), g_roadLand.end(), ShelterProbe::LandCell{});
 		std::fill(g_roadRetryAt.begin(), g_roadRetryAt.end(), 0.0);
 		g_roadCandidates.clear();
 		g_roadCursor = 0; g_roadScanAt = 0; g_roadHavePosition = false;
-		g_roadsLogged = 0;
-		std::fill(g_raw.begin(), g_raw.end(), static_cast<uint8_t>(0));
+		g_changeLines = 0;
 
-		g_transition = true;
-		g_fadeCells.ActivateAll();
+		g_dirty = true;
 		g_capDirty = true;
 	}
 
@@ -476,6 +586,12 @@ namespace Shelter
 	{
 		Reset();
 		if (!g_allocated) { return; }
+		g_window.Forget();
+		g_roadCache.Reset();
+		std::fill(g_roads.begin(), g_roads.end(), uint8_t{0});
+		g_roadsLogged = 0;
+		std::fill(g_raw.begin(), g_raw.end(), static_cast<uint8_t>(0));
+		std::fill(g_cap.begin(), g_cap.end(), static_cast<uint8_t>(255));
 		std::fill(g_smooth.begin(), g_smooth.end(), 0);
 		std::fill(g_roofDisplay.begin(), g_roofDisplay.end(), 0.0f);
 		std::fill(g_roofVisible.begin(), g_roofVisible.end(), 0);
@@ -605,17 +721,30 @@ namespace Shelter
 
 		const RE::NiPoint3 position = player->GetPosition();
 
-		const int32_t wasX = g_centreCellX;
-		const int32_t wasY = g_centreCellY;
-
 		g_centreCellX = static_cast<int32_t>(std::floor(position.x / kTexelSize));
 		g_centreCellY = static_cast<int32_t>(std::floor(position.y / kTexelSize));
 
-		const bool moved = !g_haveCentre || wasX != g_centreCellX || wasY != g_centreCellY;
-		if (moved) {
+		const bool caps = Settings::shelterMeshCap && !g_failed;
+		static const uint32_t nearCells = Window::CellsWithin(kNearReach / kTexelSize);
+		static const uint32_t nearRefreshCells = Window::CellsWithin(kNearRefreshReach / kTexelSize);
+		const auto updateAt = Steady::now();
+		bool nearEntered = false;
+		if (g_window.Move(g_centreCellX, g_centreCellY, [&](uint32_t index, uint32_t rank) {
+			nearEntered |= rank < nearCells;
+			g_raw[index] = 0;
+			g_roofDisplay[index] = 0.0f;
+			g_dirty |= g_roofVisible[index] != 0;
+			g_roofVisible[index] = 0;
+			const uint8_t cap = caps && rank < nearCells ? 0 : 255;
+			g_cap[index] = g_capVisible[index] = cap;
+			g_capDisplay[index] = cap;
+		})) {
 			++g_revision;
-			g_probeSettled = false;
 			g_capDirty = true;
+		}
+		if (nearEntered) {
+			g_fill = Fill::kNear;
+			g_fillStarted = updateAt;
 		}
 		g_haveCentre = true;
 
@@ -629,88 +758,87 @@ namespace Shelter
 		const auto refresh = g_probeClock.Advance(delta,
 			static_cast<uint32_t>(std::max(Settings::shelterRefresh, 0)), total);
 		DiscoverRoads(tes, player, position, !paused && delta > 0 && delta < 0.25f ? delta : 0.0f);
-		for (uint32_t i = 0; i < refresh.cells; ++i) {
-			g_filledX[g_ageCursor] = -0x40000000;
-			g_ageCursor = (g_ageCursor + 1) % total;
-		}
-
-		const uint32_t budget = static_cast<uint32_t>(std::max(Settings::shelterBudget, 1));
 
 		static uint32_t reportedRays = 0, roofChanges = 0, capChanges = 0;
-		const uint32_t raysPerCell = Settings::shelterMeshCap && !g_failed ? 2u : 1u;
-		ShelterScan::Counts scan{};
-		uint32_t landQueries = 0, cachedHeights = 0, roadRays = 0;
-		if (!g_probeSettled || refresh.due) {
-			scan = ShelterScan::Run(g_cursor, total, budget, raysPerCell, [&](uint32_t index) {
-			const uint32_t tx = index & kMask;
-			const uint32_t ty = index / kTexels;
-
-			const int32_t cellX =
-				baseX + static_cast<int32_t>((tx - static_cast<uint32_t>(baseX)) & kMask);
-			const int32_t cellY =
-				baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(baseY)) & kMask);
-
-			if (g_filledX[index] == cellX && g_filledY[index] == cellY) {
-				return ShelterScan::Result::kCached;
-			}
-
-			const RE::NiPoint3 probe{
+		uint32_t landQueries = 0, cachedHeights = 0, landMisses = 0, rays = 0;
+		const auto probe = [&](uint32_t index, int32_t cellX, int32_t cellY, bool known) {
+			const RE::NiPoint3 at{
 				(static_cast<float>(cellX) + 0.5f) * kTexelSize,
 				(static_cast<float>(cellY) + 0.5f) * kTexelSize,
 				position.z
 			};
 
 			auto& land = g_landCache[index];
-			if (!land.CanRetry(cellX, cellY, g_probeClock.now)) {
-				return ShelterScan::Result::kCached;
-			}
+			if (!land.CanRetry(cellX, cellY, g_probeClock.now)) { return ShelterQueue::Result::kWait; }
 			float landZ = 0.0f;
 			if (!land.Get(cellX, cellY, landZ)) {
 				++landQueries;
-				if (!tes->GetLandHeight(probe, landZ)) {
+				if (!tes->GetLandHeight(at, landZ)) {
 					land.Miss(cellX, cellY, g_probeClock.now);
-					return ShelterScan::Result::kNoLand;
+					++landMisses;
+					return ShelterQueue::Result::kNoLand;
 				}
 				land.Store(cellX, cellY, landZ);
 			} else {
 				++cachedHeights;
 			}
 
-			const bool occluded = Occluded(tes, probe.x, probe.y, landZ);
+			const auto sample = SampleCell(tes, cellX, cellY, landZ, caps, known, rays);
+			if (sample.blocked) {
+				++g_changes.actors;
+				if (known) { return ShelterQueue::Result::kDone; }
+			}
 
-			const uint8_t value = occluded ? 255 : 0;
-			if (g_raw[index] != value) {
-				g_raw[index] = value;
+			const float distance = std::hypot(at.x - position.x, at.y - position.y);
+			if (g_raw[index] != sample.roof) {
+				NoteChange("roof", !known, distance, g_raw[index], sample.roof, at, sample.roofObject);
+				g_raw[index] = sample.roof;
 				++roofChanges;
 				g_fadeCells.Activate(index);
 				g_transition = true;
 			}
-
-			if (raysPerCell == 2) {
-				bool road = false;
-				const uint8_t cap = CapFor(tes, probe.x, probe.y, landZ, road);
-				if (road && !g_roadCache.Contains(cellX, cellY)) {
-					RememberRoad(cellX, cellY, RoadCoverage(tes, cellX, cellY, landZ, roadRays));
+			if (caps) {
+				if (sample.road && !g_roadCache.Contains(cellX, cellY)) {
+					RememberRoad(cellX, cellY, RoadCoverage(tes, cellX, cellY, landZ, rays), "the sweep");
 				}
-
-				if (g_cap[index] != cap) {
-					g_cap[index] = cap;
+				if (g_cap[index] != sample.cap) {
+					if (known || g_cap[index] != 0) {
+						NoteChange("cap", !known, distance, g_cap[index], sample.cap, at, sample.capObject);
+					}
+					g_cap[index] = sample.cap;
 					++capChanges;
 					g_fadeCells.Activate(index);
 					g_transition = true;
 				}
 			}
+			return ShelterQueue::Result::kDone;
+		};
 
-			g_filledX[index] = cellX;
-			g_filledY[index] = cellY;
-			return ShelterScan::Result::kUpdated;
-		});
-			g_probeSettled = scan.scanned == total;
+		const double elapsed = g_lastUpdate == Steady::time_point{} ? 1.0 / 60.0 :
+			std::chrono::duration<double>(updateAt - g_lastUpdate).count();
+		g_lastUpdate = updateAt;
+		const auto budget = static_cast<uint32_t>(std::max(Settings::shelterBudget, 1));
+		const uint32_t cells = g_allowance.Take(elapsed, std::max(budget / (caps ? 2u : 1u), 1u));
+		g_refreshOwed = std::min(g_refreshOwed + refresh.cells, total);
+		if (refresh.due) { g_window.Retry(); }
+
+		g_window.Update(cells, kNearRush, nearCells, nearRefreshCells, g_refreshOwed, probe);
+
+		if (g_fill == Fill::kNear && g_window.Reached(nearCells)) {
+			g_fill = Fill::kAll;
+			logger::info("Shelter: ground within {:.0f} units known after {:.2f} s", kNearReach,
+				std::chrono::duration<double>(Steady::now() - g_fillStarted).count());
+		} else if (g_fill == Fill::kAll && g_window.Reached(total)) {
+			g_fill = Fill::kNone;
+			logger::info("Shelter: the whole window known after {:.1f} s",
+				std::chrono::duration<double>(Steady::now() - g_fillStarted).count());
 		}
+		if (g_fill == Fill::kNone) { g_nearestQueued = std::min(g_nearestQueued, g_window.NearestQueued() * kTexelSize); }
+
 		Profiler::Tally(Profiler::Count::kShelterLandAttempts, landQueries);
 		Profiler::Tally(Profiler::Count::kShelterLandCached, cachedHeights);
-		Profiler::Tally(Profiler::Count::kShelterLandMisses, scan.misses);
-		Profiler::Tally(Profiler::Count::kShelterRays, scan.rays + roadRays);
+		Profiler::Tally(Profiler::Count::kShelterLandMisses, landMisses);
+		Profiler::Tally(Profiler::Count::kShelterRays, rays);
 
 		if (g_transition) {
 			const float alpha = ShelterTransition::Alpha(delta);
@@ -755,14 +883,21 @@ namespace Shelter
 			g_capUploadPending = true;
 		}
 
-		reportedRays += scan.rays;
+		reportedRays += rays;
 		static auto reportAt = std::chrono::steady_clock::now();
 		const auto now = std::chrono::steady_clock::now();
 		if (now - reportAt >= std::chrono::seconds(5)) {
 			if (Settings::logSnowCoverage) {
 				logger::info("Shelter transitions: {} rays, {} roof target changes, {} cap target changes; blending={}",
 					reportedRays, roofChanges, capChanges, g_transition);
+				logger::info("Shelter changes under 256/512/1024/2048/3195/further units: new cells {}, refreshes {}, roads {}; rays stopped by an actor {}",
+					RingCounts(g_changes.entered), RingCounts(g_changes.refreshed), RingCounts(g_changes.roads), g_changes.actors);
+				logger::info("Shelter queue: {}", std::isfinite(g_nearestQueued) ?
+					std::format("nearest unchecked ground {:.0f} units away", g_nearestQueued) :
+					std::string("never behind"));
+				g_changes = {};
 			}
+			g_nearestQueued = std::numeric_limits<float>::infinity();
 			reportedRays = roofChanges = capChanges = 0;
 			reportAt = now;
 		}

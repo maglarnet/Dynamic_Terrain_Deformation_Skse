@@ -23,7 +23,7 @@
 #include "CoverageShelterCombine.h"
 #include <chrono>
 #include <random>
-#include "ShelterScan.h"
+#include "ShelterQueue.h"
 #include "ShelterProbeCache.h"
 #include "BlanketTessellation.h"
 #include "PatchArea.h"
@@ -670,83 +670,139 @@ void CheckMagicPatterns(Field& field)
 	std::puts("PASS magic impacts: land/snow, directional shouts, radius caps and idempotence");
 }
 
-void TestShelterScan()
+void TestShelterQueue()
 {
-	using Result = ShelterScan::Result;
-	constexpr uint32_t total = 128 * 128;
-	uint32_t cursor = total - 7;
-	std::vector<unsigned> visits(total);
-	for (uint32_t frame = 0; frame < (total + 47) / 48; ++frame) {
-		const auto counts = ShelterScan::Run(cursor, total, 48, 2, [&](uint32_t index) {
-			++visits[index];
-			return Result::kNoLand;
-		});
-		Require(counts.attempts == 48 && counts.misses == 48 && counts.rays == 0,
-			"Missing land must consume a hard attempt budget without firing rays");
-	}
-	Require(std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n >= 1 && n <= 2; }),
-		"Budgeted retries must reach every cell across ring wrap without starvation");
+	using ShelterQueue::Result;
+	using Window = ShelterQueue::Window<128>;
+	constexpr uint32_t total = Window::kTotal;
+	constexpr float texel = 64.0f;
+	const auto nearCells = Window::CellsWithin(2048.0f / texel), nearRefresh = Window::CellsWithin(1024.0f / texel);
+	Require(Window::CellsWithin(0) == 1 && Window::CellsWithin(1) == 5 && Window::CellsWithin(1000) == total, "Ranks must count cells by distance");
 
-	for (uint32_t rayCost : { 1u, 2u }) {
-		for (uint32_t budget : { 1u, 2u, 3u, 48u }) {
-			std::vector<uint32_t> expected, actual;
-			uint32_t oldCursor = 93, oldRays = 0, scanned = 0;
-			while (oldRays + rayCost <= std::max(budget, rayCost) && scanned < 97) {
-				const uint32_t index = oldCursor;
-				oldCursor = (oldCursor + 1) % 97;
-				++scanned;
-				if (index % 3 == 0) { continue; }
-				expected.push_back(index);
-				oldRays += rayCost;
-			}
-			cursor = 93;
-			const auto counts = ShelterScan::Run(cursor, 97, budget, rayCost, [&](uint32_t index) {
-				if (index % 3 == 0) { return Result::kCached; }
-				actual.push_back(index);
-				return Result::kUpdated;
-			});
-			Require(actual == expected && cursor == oldCursor && counts.rays == oldRays,
-				"Loaded-land sampling order and ray budget must match the previous scheduler");
-		}
+	for (const int fps : { 25, 30, 38, 60, 144, 300 }) {
+		ShelterQueue::Allowance allowance;
+		uint32_t cells = 0;
+		for (int frame = 0; frame < fps * 10; ++frame) { cells += allowance.Take(1.0 / fps, 24); }
+		Require(cells >= 14399 && cells <= 14400, "The probe budget must be 1440 cells a second at every tested FPS");
 	}
+	ShelterQueue::Allowance stalled;
+	Require(stalled.Take(20, 24) == 72 && stalled.Take(-1, 24) == 0 && stalled.Take(std::numeric_limits<double>::quiet_NaN(), 24) == 0,
+		"A stall brings at most three steps' work, invalid time none");
 
-	std::vector<bool> filled(257);
-	bool streamed = false;
-	cursor = 250;
-	const auto probe = [&](uint32_t index) {
-		if (filled[index]) { return Result::kCached; }
-		if (!streamed && index % 3 != 0) { return Result::kNoLand; }
-		filled[index] = true;
-		return Result::kUpdated;
+	const auto distance = [](int32_t x, int32_t y, int32_t cx, int32_t cy) {
+		return std::hypot(static_cast<float>(x - cx), static_cast<float>(y - cy));
 	};
-	for (unsigned frame = 0; frame < 20; ++frame) {
-		const auto counts = ShelterScan::Run(cursor, 257, 48, 2, probe);
-		Require(counts.attempts <= 48 && counts.rays <= 48, "Mixed land must obey both budgets");
+	auto window = std::make_unique<Window>();
+	uint32_t entered = 0;
+	const auto enter = [&](uint32_t, uint32_t) { ++entered; };
+	Require(window->Move(-70, 200, enter) && entered == total && !window->Move(-70, 200, enter), "A first window is all new; the same cell is no move");
+	float last = 0;
+	std::vector<unsigned> visits(total);
+	const auto nearest = [&](uint32_t i, int32_t x, int32_t y, bool known) {
+		const float d = distance(x, y, -70, 200);
+		Require(!known && i == Window::Index(x, y) && d >= last, "Unknown ground must be probed nearest first, at its own index");
+		last = d;
+		++visits[i];
+		return Result::kDone;
+	};
+	uint32_t updates = 0;
+	for (uint32_t asked = 1; asked; ++updates) {
+		const bool rushed = !window->Reached(nearCells);
+		asked = window->Run(24, 96, nearCells, nearest);
+		Require(asked <= (rushed ? 96u : 24u), "Probing must keep to its budget");
+		if (updates == (nearCells + 95) / 96) { Require(window->Reached(nearCells), "Near ground must be known at the rushed rate"); }
 	}
-	for (uint32_t i = 0; i < filled.size(); ++i) {
-		Require(filled[i] == (i % 3 == 0), "Failed land must remain invalid for later retry");
-	}
+	Require(std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n == 1; }) && std::isinf(window->NearestQueued()),
+		"Every cell must be probed once, and then none be queued");
+
+	entered = 0;
+	window->Move(-69, 201, [&](uint32_t, uint32_t rank) { ++entered; Require(rank >= nearCells, "A step must bring in ground at the edge only"); });
+	Require(entered == 255, "A diagonal step brings in one row and one column");
+	entered = 0;
+	window->Recheck();
+	uint32_t again = 0;
+	window->Run(total, total, 0, [&](uint32_t, int32_t, int32_t, bool known) { again += !known; return Result::kDone; });
+	Require(entered == 0 && again == total, "A recheck probes every cell without handing any to another place");
+
+	bool streamed = false;
+	std::vector<uint8_t> filled(total);
+	window->Forget();
+	window->Move(0, 0, enter);
+	const auto patchy = [&](uint32_t i, int32_t, int32_t, bool) {
+		if (!streamed && i % 3) { return i % 3 == 1 ? Result::kNoLand : Result::kWait; }
+		filled[i] = 1;
+		return Result::kDone;
+	};
+	Require(window->Run(48, 48, 0, [](uint32_t, int32_t, int32_t, bool) { return Result::kNoLand; }) == 48, "Missing land must use up the budget");
+	while (!window->Reached(total)) { window->Run(48, 48, 0, patchy); }
+	Require(window->Run(48, 48, 0, patchy) == 0, "Missing land waits for its retry");
 	streamed = true;
-	for (unsigned frame = 0; frame < 12; ++frame) {
-		ShelterScan::Run(cursor, 257, 48, 2, probe);
-	}
-	Require(std::all_of(filled.begin(), filled.end(), [](bool value) { return value; }),
-		"Land arriving under a stationary window must converge without a reset");
-	const auto cached = ShelterScan::Run(cursor, 257, 48, 2, probe);
-	Require(cached.scanned == 257 && cached.attempts == 0 && cached.rays == 0,
-		"Cached cells must consume neither query nor ray budget");
-	std::fill(filled.begin(), filled.end(), false);
-	for (unsigned frame = 0; frame < 12; ++frame) {
-		ShelterScan::Run(cursor, 257, 48, 2, probe);
-	}
-	Require(std::all_of(filled.begin(), filled.end(), [](bool value) { return value; }),
-		"Invalidation after a window move must repopulate the ring");
-	const auto empty = ShelterScan::Run(cursor, 0, 48, 2, [](uint32_t) {
-		throw std::runtime_error("Empty ring must never be probed");
-		return Result::kUpdated;
+	window->Retry();
+	while (!window->Reached(total)) { window->Run(48, 48, 0, patchy); }
+	Require(std::all_of(filled.begin(), filled.end(), [](uint8_t v) { return v; }), "Late land must be found without a reset");
+
+	std::fill(visits.begin(), visits.end(), 0u);
+	uint32_t close = 0;
+	window->Refresh(total * 4, nearRefresh, [&](uint32_t i, int32_t x, int32_t y, bool known) {
+		Require(known, "Only known ground is refreshed");
+		++visits[i];
+		close += distance(x, y, 0, 0) <= 16.0f;
+		return Result::kDone;
 	});
-	Require(empty.scanned == 0, "Empty ring must finish without scanning");
-	std::puts("PASS shelter budgets: missing/mixed/loaded land, wrap, streaming retries and invalidation");
+	Require(close == total && std::all_of(visits.begin(), visits.end(), [](unsigned n) { return n >= 3; }), "A quarter of the refresh goes round the near ground, the rest round all other");
+	window->Recheck();
+	window->Refresh(total, nearRefresh, [](uint32_t, int32_t, int32_t, bool) { Require(false, "Unknown ground must not be refreshed"); return Result::kDone; });
+
+	window->Run(nearCells, nearCells, 0, [](uint32_t, int32_t, int32_t, bool) { return Result::kDone; });
+	std::fill(visits.begin(), visits.end(), 0u);
+	window->Refresh(nearRefresh, nearRefresh, [&](uint32_t i, int32_t x, int32_t y, bool) {
+		Require(distance(x, y, 0, 0) <= 16.0f, "While ground is queued the refresh stays near the player");
+		++visits[i];
+		return Result::kDone;
+	});
+	Require(std::count(visits.begin(), visits.end(), 1u) == nearRefresh, "The near refresh must reach each near cell once a round");
+
+	const auto play = [&](int fps, float speed, float heading, float seconds, float& nearAt, float& allAt) {
+		auto field = std::make_unique<Window>();
+		ShelterQueue::Allowance allowance;
+		ShelterProbe::Clock clock;
+		uint32_t owed = 0;
+		float x = 1000.0f, y = -3000.0f, closest = std::numeric_limits<float>::infinity();
+		nearAt = allAt = -1;
+		const auto done = [](uint32_t, int32_t, int32_t, bool) { return Result::kDone; };
+		for (int frame = 0; frame < static_cast<int>(seconds * fps); ++frame) {
+			if (allAt >= 0) {
+				x += std::cos(heading) * speed / fps;
+				y += std::sin(heading) * speed / fps;
+			}
+			field->Move(static_cast<int32_t>(std::floor(x / texel)), static_cast<int32_t>(std::floor(y / texel)), [](uint32_t, uint32_t) {});
+			owed = std::min(owed + clock.Advance(1.0f / fps, 16, total).cells, total);
+			field->Update(allowance.Take(1.0 / fps, 24), 4, nearCells, nearRefresh, owed, done);
+			const float now = static_cast<float>(frame + 1) / fps;
+			if (nearAt < 0 && field->Reached(nearCells)) { nearAt = now; }
+			if (allAt < 0) {
+				if (field->Reached(total)) { allAt = now; }
+			} else {
+				closest = std::min(closest, field->NearestQueued() * texel);
+			}
+		}
+		return closest;
+	};
+	for (const int fps : { 25, 30, 38, 60, 144 }) {
+		float closest[3], nearAt = 0, allAt = 0;
+		constexpr float speeds[3]{ 370, 500, 750 };
+		for (int s = 0; s < 3; ++s) {
+			closest[s] = std::numeric_limits<float>::infinity();
+			for (const float heading : { 0.0f, 0.785f, 2.2f }) {
+				closest[s] = std::min(closest[s], play(fps, speeds[s], heading, 40, nearAt, allAt));
+			}
+		}
+		Require(closest[0] > 3850 && closest[1] > 3195 && closest[2] > 2048, "Moving must not outrun the probing near the player");
+		Require(nearAt > 0 && nearAt < 0.8f && allAt < 14, "A load must be probed near the player first");
+		std::printf("PASS shelter queue at %d FPS: nearest queued ground %.0f running, %.0f sprinting, %.0f riding; after a load 2048 units known in %.2f s, all in %.1f s\n",
+			fps, closest[0], closest[1], closest[2], nearAt, allAt);
+	}
+	std::puts("PASS shelter queue: order, budget, moves, recheck, missing land and refresh");
 }
 
 void CheckDecayPrecision(Field& field)
@@ -1032,7 +1088,7 @@ int main(int argc, char** argv)
 		Require(ShelterTransition::Alpha(std::numeric_limits<float>::quiet_NaN()) == 0, "Invalid delta must be ignored");
 		std::puts("PASS shelter transitions: frame rate, pause, reversal and invalid time");
 		TestActorSnowHeight();
-		TestShelterScan();
+		TestShelterQueue();
 		{
 			for (const int fps : { 30, 60, 144, 300 }) {
 				ShelterProbe::Clock clock;
