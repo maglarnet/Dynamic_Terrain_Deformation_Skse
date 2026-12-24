@@ -929,6 +929,7 @@ namespace Hooks
 		}
 
 		std::mutex g_frameWorkLock;
+		bool g_bloodAfterDecalUpdate{ false };
 		struct Main_Update
 		{
 			static void thunk(RE::Main* main, float delta)
@@ -1007,15 +1008,56 @@ namespace Hooks
 				SnowSparkle::Update(step);
 				Profiler::AddCpuTicks(Profiler::CpuScope::kSparkleUpdate, Profiler::Ticks() - sparkleStarted);
 
-				const auto bloodStarted = Profiler::Ticks();
-				BloodDecals::Update();
-				Profiler::AddCpuTicks(Profiler::CpuScope::kBloodUpdate, Profiler::Ticks() - bloodStarted);
+				if (!g_bloodAfterDecalUpdate) {
+					const auto bloodStarted = Profiler::Ticks();
+					BloodDecals::Update();
+					Profiler::AddCpuTicks(Profiler::CpuScope::kBloodUpdate, Profiler::Ticks() - bloodStarted);
+				}
 
 				guard.unlock();
 				func(a1, a2);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+
+		struct DecalManager_Update
+		{
+			static void thunk(RE::BGSDecalManager* a_manager)
+			{
+				func(a_manager);
+				if (!TerrainActivity::Active()) { return; }
+				const auto started = Profiler::Ticks();
+				BloodDecals::Update();
+				Profiler::AddCpuTicks(Profiler::CpuScope::kBloodUpdate, Profiler::Ticks() - started);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		std::uintptr_t FindDecalUpdateCall()
+		{
+			if (!REL::Module::IsAE()) { return 0; }
+			const auto caller = REL::ID(36564).address();
+			const auto update = REL::ID(15207).address();
+			const auto singleton = REL::ID(400561).address();
+			constexpr std::size_t kSearch = 0x1000;
+			const auto* code = reinterpret_cast<const std::uint8_t*>(caller);
+			const auto rel32 = [&](std::size_t at) {
+				std::int32_t value;
+				std::memcpy(&value, code + at, sizeof(value));
+				return value;
+			};
+			std::uintptr_t found = 0;
+			int matches = 0;
+			for (std::size_t i = 7; i + 5 <= kSearch; ++i) {
+				if (code[i] != 0xE8 || caller + i + 5 + rel32(i + 1) != update) { continue; }
+				const std::size_t load = i - 7;
+				if (code[load] != 0x48 || code[load + 1] != 0x8B || code[load + 2] != 0x0D ||
+					caller + load + 7 + rel32(load + 3) != singleton) { continue; }
+				found = caller + i;
+				++matches;
+			}
+			return matches == 1 ? found : 0;
+		}
 
 		struct Main_RenderWorld_BlendedDecals
 		{
@@ -1086,6 +1128,15 @@ namespace Hooks
 		logger::info("Installed BSLightingShader/BSUtilityShader geometry hooks and the "
 		             "Main_RenderDepth field update (call site {:X}, opcode E8)",
 			renderDepthCall);
+
+		if (const auto decalCall = FindDecalUpdateCall()) {
+			DecalManager_Update::func = trampoline.write_call<5>(decalCall, DecalManager_Update::thunk);
+			g_bloodAfterDecalUpdate = true;
+			logger::info("Blood decals: the scan runs right after the game's decal update (call site {:X})", decalCall);
+		} else {
+			logger::warn("Blood decals: the game's decal update call was not found on this runtime, "
+			             "so the scan stays in the depth hook");
+		}
 
 		if (Settings::snowSparkle) {
 			const auto blendedDecalsCall =
