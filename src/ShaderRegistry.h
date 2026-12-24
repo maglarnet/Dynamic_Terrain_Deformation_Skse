@@ -15,10 +15,23 @@ namespace ShaderRegistry
 
 	bool InstallEarly();
 
+	bool WatchDeviceMadeBy(HMODULE a_module);
+
 	bool Install(ID3D11Device* a_device);
 	bool InstallContextObservers(ID3D11DeviceContext* a_context);
 
 	Bytecode For(ID3D11VertexShader* a_shader);
+
+	inline bool PackPresent()
+	{
+		static const bool present = GetModuleHandleW(L"CommunityShaders.dll") != nullptr;
+		return present;
+	}
+
+	constexpr bool GameRecordDescribes(const void* a_bound, const void* a_recorded, bool a_packPresent)
+	{
+		return !a_packPresent || a_bound == a_recorded;
+	}
 
 	size_t Count();
 

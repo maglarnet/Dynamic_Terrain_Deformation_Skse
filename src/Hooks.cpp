@@ -169,6 +169,7 @@ namespace Hooks
 		std::unordered_map<uint64_t, Reflection::Signature>    g_signatures;
 
 		std::unordered_map<const void*, const Reflection::Signature*> g_resolved;
+		std::atomic_bool                                              g_unreadable{ false };
 
 		const Reflection::Signature* SignatureFor(const DrawInfo& a_info)
 		{
@@ -179,6 +180,10 @@ namespace Hooks
 				kDiffers,
 				kUnknown,
 			};
+
+			if (a_info.isNearLand && g_unreadable) {
+				return nullptr;
+			}
 
 			ID3D11VertexShader* bound = nullptr;
 			if (auto* context = globals::d3d::context) {
@@ -209,8 +214,17 @@ namespace Hooks
 						bytecode = actual.data;
 						size = actual.size;
 					}
-				} else {
+				} else if (ShaderRegistry::GameRecordDescribes(bound, a_info.gameShader, ShaderRegistry::PackPresent())) {
 					source = Source::kUnknown;
+				} else {
+					if (a_info.isNearLand && !g_unreadable.exchange(true)) {
+						logger::error("The shader pack's vertex shader was made before we could record it, so its "
+									  "registers are unknown. The ground is drawn flat rather than with the wrong "
+									  "textures. ({} recorded)",
+							ShaderRegistry::Count());
+					}
+					bound->Release();
+					return nullptr;
 				}
 			}
 

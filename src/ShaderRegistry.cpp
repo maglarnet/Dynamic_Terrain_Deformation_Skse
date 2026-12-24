@@ -137,10 +137,27 @@ namespace ShaderRegistry
 			return hr;
 		}
 
-		bool PatchImport(const char* a_module, const char* a_function, void* a_detour,
+		decltype(&D3D11CreateDevice) g_watchedCreateDevice{ nullptr };
+
+		HRESULT WINAPI WatchedCreateDevice(IDXGIAdapter* a_adapter, D3D_DRIVER_TYPE a_driverType,
+			HMODULE a_software, UINT a_flags, const D3D_FEATURE_LEVEL* a_featureLevels,
+			UINT a_featureLevelCount, UINT a_sdkVersion, ID3D11Device** a_device,
+			D3D_FEATURE_LEVEL* a_featureLevel, ID3D11DeviceContext** a_context)
+		{
+			const HRESULT hr = g_watchedCreateDevice(a_adapter, a_driverType, a_software, a_flags,
+				a_featureLevels, a_featureLevelCount, a_sdkVersion, a_device, a_featureLevel, a_context);
+
+			if (SUCCEEDED(hr) && a_device && *a_device && !g_installed && Install(*a_device)) {
+				logger::info("ShaderRegistry: recording from the shader pack's own device");
+			}
+
+			return hr;
+		}
+
+		bool PatchImport(HMODULE a_image, const char* a_module, const char* a_function, void* a_detour,
 			void** a_original)
 		{
-			auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
+			auto* base = reinterpret_cast<uint8_t*>(a_image);
 			if (!base) {
 				return false;
 			}
@@ -215,9 +232,20 @@ namespace ShaderRegistry
 			return true;
 		}
 
-		return PatchImport("d3d11.dll", "D3D11CreateDeviceAndSwapChain",
+		return PatchImport(GetModuleHandleW(nullptr), "d3d11.dll", "D3D11CreateDeviceAndSwapChain",
 			reinterpret_cast<void*>(&CreateDeviceAndSwapChainDetour),
 			reinterpret_cast<void**>(&g_originalCreateDevice));
+	}
+
+	bool WatchDeviceMadeBy(HMODULE a_module)
+	{
+		if (!a_module || g_installed || g_watchedCreateDevice) {
+			return true;
+		}
+
+		return PatchImport(a_module, "d3d11.dll", "D3D11CreateDevice",
+			reinterpret_cast<void*>(&WatchedCreateDevice),
+			reinterpret_cast<void**>(&g_watchedCreateDevice));
 	}
 
 	bool InstallContextObservers(ID3D11DeviceContext* a_context)

@@ -104,6 +104,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	}
 
 	messaging->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+		if (a_msg && a_msg->type == SKSE::MessagingInterface::kPostLoad &&
+			!ShaderRegistry::WatchDeviceMadeBy(GetModuleHandleW(L"CommunityShaders.dll"))) {
+			logger::warn("ShaderRegistry: could not watch the shader pack's device - with frame generation on, "
+						 "its land shaders may go unseen and the ground is then left flat");
+		}
 		if (a_msg && a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			OnDataLoaded();
 		}

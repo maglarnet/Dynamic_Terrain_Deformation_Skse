@@ -94,6 +94,14 @@ if(BUILD_OFFLINE_TOOLS)
     target_compile_features(ShaderGen PRIVATE cxx_std_23)
     target_link_libraries(ShaderGen PRIVATE d3dcompiler.lib dxguid.lib)
 
+    add_executable(ShaderRegistryTest tools/offline/ShaderRegistryTest.cpp)
+    target_include_directories(ShaderRegistryTest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/offline
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(ShaderRegistryTest PRIVATE cxx_std_23)
+    target_link_libraries(ShaderRegistryTest PRIVATE minhook d3d11.lib d3dcompiler.lib dxguid.lib)
+
     add_executable(StampSurfaceTest tools/offline/StampSurfaceTest.cpp)
     add_executable(TerrainProcessingGuardTest tools/offline/TerrainProcessingGuardTest.cpp)
     target_include_directories(TerrainProcessingGuardTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
