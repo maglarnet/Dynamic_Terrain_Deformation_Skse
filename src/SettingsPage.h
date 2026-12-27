@@ -52,7 +52,8 @@ namespace SettingsPage
 			"How deep legs sink into raised snow: 1 is down to the ground. Only new tracks change.",
 			Group::kSnow, 0.5f, 0, 1, "%.2f", kNothing, [] { return Settings::snowTrenchDepth; } },
 		Item{ "BlendStrength", "Ground in tracks",
-			"How much of the ground shows through in tracks: 0 keeps tracks in snow white.",
+			"How much of the ground shows through in tracks: 0 keeps tracks in snow white. No effect with "
+			"Community Shaders 2.1.5 or newer.",
 			Group::kSnow, 0.45f, 0, 1, "%.2f", kNothing, [] { return Settings::blendStrength; } },
 		Item{ "ExcludeRoadSnow", "Clear roads",
 			"Keeps raised snow off the roads.",
