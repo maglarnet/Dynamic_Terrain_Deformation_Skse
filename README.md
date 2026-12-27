@@ -12,6 +12,10 @@ This is a heavily reduced standalone SKSE port of my own Community Shaders featu
 
 Includes code adapted from Community Shaders. See [NOTICE](NOTICE) for credits and third-party licences.
 
+## In-game settings
+
+With [SKSE Menu Framework](https://www.nexusmods.com/skyrimspecialedition/mods/120352) installed, the settings changed most often are on a page of its menu, under Dynamic Terrain Deformation. Changes show at once and are saved to `NMN_DeformableTerrain.ini`, which has all the other settings. The framework is optional.
+
 ## Snow height for animation mods
 
 `NMN_SnowHeight` is a float behaviour graph variable: how far the snow surface is above an actor's root (feet), in Skyrim units. Flat snow reads about 35 at default settings and slopes can reach about 45. Players can change the snow height, so use thresholds rather than exact values.

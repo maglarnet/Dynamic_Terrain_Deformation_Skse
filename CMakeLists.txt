@@ -37,6 +37,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/SnowView.cpp
     src/SurfaceProfiles.cpp
     src/Settings.cpp
+    src/SettingsMenu.cpp
     src/SurfaceTypes.cpp
     src/Tessellation.cpp
     src/Weather.cpp
@@ -108,6 +109,15 @@ if(BUILD_OFFLINE_TOOLS)
     target_include_directories(SnowHeightMapTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_features(SnowHeightMapTest PRIVATE cxx_std_23)
     target_link_libraries(SnowHeightMapTest PRIVATE d3d11.lib d3dcompiler.lib)
+
+    add_executable(SettingsPageTest tools/offline/SettingsPageTest.cpp)
+    target_include_directories(SettingsPageTest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/offline
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_features(SettingsPageTest PRIVATE cxx_std_23)
+    target_link_libraries(SettingsPageTest PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)
+    target_compile_definitions(SettingsPageTest PRIVATE SHIPPED_INI="${CMAKE_CURRENT_SOURCE_DIR}/dist/NMN_DeformableTerrain.ini")
 
     add_executable(PendingStateTest tools/offline/PendingStateTest.cpp)
     target_include_directories(PendingStateTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

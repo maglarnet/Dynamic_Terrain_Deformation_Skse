@@ -349,5 +349,9 @@ namespace Settings
 
 	bool PollForChanges(float a_deltaSeconds);
 
+	bool Change(const std::string& a_key, const std::string& a_value);
+
+	std::string Save(std::string_view a_key, std::string_view a_value);
+
 	void ApplyLogLevel();
 }

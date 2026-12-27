@@ -739,7 +739,14 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			ID3D11HullShader*   hs{ nullptr };
 			ID3D11DomainShader* ds{ nullptr };
 			bool                failed{ false };
+			bool                stale{ false };
 			std::shared_ptr<ShaderCompiler::Job> pending;
+
+			void Release()
+			{
+				if (hs) { hs->Release(); hs = nullptr; }
+				if (ds) { ds->Release(); ds = nullptr; }
+			}
 		};
 
 		std::mutex                            g_cacheLock;
@@ -768,6 +775,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			if (!job || !job->ready.load(std::memory_order_acquire)) {
 				return false;
 			}
+			pair.Release();
 			if (!job->hull || !job->domain || !job->error.empty()) {
 				logger::error("Terrain shader compilation failed: {}", job->error);
 				pair.failed = true;
@@ -783,8 +791,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 					}
 				}
 				if (pair.failed) {
-					if (pair.hs) { pair.hs->Release(); pair.hs = nullptr; }
-					if (pair.ds) { pair.ds->Release(); pair.ds = nullptr; }
+					pair.Release();
 					logger::error("Terrain shader creation failed (hs={:08X}, ds={:08X})",
 						static_cast<uint32_t>(hs), static_cast<uint32_t>(ds));
 				}
@@ -804,8 +811,9 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 			const uint64_t key = Reflection::Key(a_signature);
 
-			if (const auto it = cache.find(key); it != cache.end()) {
-				return it->second.failed || it->second.pending ? nullptr : &it->second;
+			const auto known = cache.find(key);
+			if (known != cache.end() && !known->second.stale) {
+				return known->second.hs ? &known->second : nullptr;
 			}
 
 			Profiler::Tally(Profiler::Count::kShaderBuilds);
@@ -836,6 +844,10 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				logger::info("Generated DS for 0x{:016X}:\n{}", a_vertexDesc, dsSource);
 			}
 
+			if (known != cache.end()) {
+				pair.hs = known->second.hs;
+				pair.ds = known->second.ds;
+			}
 			pair.pending = std::make_shared<ShaderCompiler::Job>();
 			pair.pending->hullSource = hsSource;
 			pair.pending->domainSource = dsSource;
@@ -847,7 +859,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			}
 			cache[key] = std::move(pair);
 			const auto& stored = cache.at(key);
-			return stored.failed || stored.pending ? nullptr : &stored;
+			return stored.hs ? &stored : nullptr;
 		}
 
 		struct MaterialCB
@@ -1128,6 +1140,16 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 		Profiler::AddCpuTicks(Profiler::CpuScope::kShaderPrepare, Profiler::Ticks() - started);
 	}
 
+	void Rebuild()
+	{
+		const std::scoped_lock lock(g_cacheLock);
+		for (auto* cache : { &g_cache, &g_probeCache, &g_bloodCache, &g_authoredCache }) {
+			for (auto& [key, pair] : *cache) {
+				pair.stale = true;
+			}
+		}
+	}
+
 	void Reset()
 	{
 		if (g_active) { EndDraw(); }
@@ -1137,12 +1159,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 		ShaderCompiler::GetWorker().CancelQueued();
 		for (auto* cache : { &g_cache, &g_probeCache, &g_bloodCache, &g_authoredCache }) {
 			for (auto& [desc, pair] : *cache) {
-				if (pair.hs) {
-					pair.hs->Release();
-				}
-				if (pair.ds) {
-					pair.ds->Release();
-				}
+				pair.Release();
 			}
 			cache->clear();
 		}

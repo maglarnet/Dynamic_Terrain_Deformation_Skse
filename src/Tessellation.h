@@ -49,5 +49,6 @@ namespace Tessellation
 	ID3D11RasterizerState* RasterizerFor(ID3D11DeviceContext*, ID3D11RasterizerState*);
 
 	void Reset();
+	void Rebuild();
 	void PrepareFrame();
 }

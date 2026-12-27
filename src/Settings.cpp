@@ -6,6 +6,7 @@
 #include "Clipmap.h"
 #include "ActorStampRange.h"
 #include "Settings.h"
+#include "SettingsPage.h"
 #include "Shelter.h"
 #include "SnowCoverage.h"
 #include "SurfaceProfiles.h"
@@ -583,6 +584,52 @@ namespace Settings
 		}
 	}
 
+	bool Change(const std::string& a_key, const std::string& a_value)
+	{
+		return ApplyTessellationSetting(a_key, a_value) ||
+		       ApplyMarkSetting(a_key, a_value) ||
+		       ApplyMagicSetting(a_key, a_value) ||
+		       ApplySurfaceSetting(a_key, a_value) ||
+		       ApplyDiagnosticSetting(a_key, a_value);
+	}
+
+	std::string Save(std::string_view a_key, std::string_view a_value)
+	{
+		const bool known = WriteTimeOrZero() == g_lastWrite;
+
+		std::string text;
+		{
+			std::ifstream file(kPath, std::ios::binary);
+			text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		}
+		if (text.empty()) {
+			return std::format("{} could not be read", kPath);
+		}
+
+		const auto changed = SettingsPage::WithValue(text, a_key, a_value);
+		if (changed == text) {
+			return {};
+		}
+
+		const auto file = CreateFileA(kPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (file == INVALID_HANDLE_VALUE) {
+			return std::format("{} could not be opened for writing (error {})", kPath, GetLastError());
+		}
+		DWORD      written = 0;
+		const bool done = WriteFile(file, changed.data(), static_cast<DWORD>(changed.size()), &written, nullptr) &&
+		                  written == changed.size() && SetEndOfFile(file);
+		const auto error = done ? 0ul : GetLastError();
+		CloseHandle(file);
+		if (!done) {
+			return std::format("{} could not be written (error {})", kPath, error);
+		}
+
+		if (known) {
+			g_lastWrite = WriteTimeOrZero();
+		}
+		return {};
+	}
+
 	void Load()
 	{
 		std::ifstream file(kPath);
@@ -617,13 +664,7 @@ namespace Settings
 			}
 			const auto value = Trim(body);
 
-			if (!ApplyTessellationSetting(key, value) &&
-				!ApplyMarkSetting(key, value) &&
-				!ApplyMagicSetting(key, value) &&
-				!ApplySurfaceSetting(key, value) &&
-				!ApplyDiagnosticSetting(key, value)) {
-
-			}
+			Change(key, value);
 		}
 
 		ApplyLogLevel();

@@ -17,6 +17,8 @@
 #include "MagicImpacts.h"
 #include "Profiler.h"
 #include "Settings.h"
+#include "SettingsMenu.h"
+#include "SettingsPage.h"
 #include "ShaderRegistry.h"
 #include "ShaderReflection.h"
 #include "Shelter.h"
@@ -976,12 +978,14 @@ namespace Hooks
 
 		std::mutex g_frameWorkLock;
 		bool g_bloodAfterDecalUpdate{ false };
+		unsigned g_menuOwes{ 0 };
 		struct Main_Update
 		{
 			static void thunk(RE::Main* main, float delta)
 			{
 				func(main, delta);
 				std::lock_guard guard(g_frameWorkLock);
+				g_menuOwes |= SettingsMenu::Update();
 				auto* player = globals::game::player;
 				auto* cell = player ? player->GetParentCell() : nullptr;
 				auto* world = player && cell && !cell->IsInteriorCell() ? player->GetWorldspace() : nullptr;
@@ -1029,8 +1033,12 @@ namespace Hooks
 				const bool  paused = globals::game::ui && globals::game::ui->GameIsPaused();
 				const float step = paused ? 0.0f : dt;
 
+				const auto owed = std::exchange(g_menuOwes, 0u) | SettingsMenu::Update();
 				if (Settings::PollForChanges(dt)) {
 					ApplyReloadedSettings();
+				} else {
+					if (owed & SettingsPage::kShaders) { Tessellation::Rebuild(); }
+					if (owed & SettingsPage::kSnowCells) { Shelter::Reset(); }
 				}
 
 				if (!RefreshTerrainActivity()) {
@@ -1184,7 +1192,7 @@ namespace Hooks
 			             "so the scan stays in the depth hook");
 		}
 
-		if (Settings::snowSparkle) {
+		{
 			const auto blendedDecalsCall =
 				REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
 			const auto decalsOpcode =
@@ -1205,6 +1213,13 @@ namespace Hooks
 					"installed normally.",
 					blendedDecalsCall, decalsOpcode);
 			}
+		}
+
+		std::string why;
+		if (SettingsMenu::Register(SKSE::PluginDeclaration::GetSingleton()->GetVersion().string("."sv), why)) {
+			logger::info("Settings page: in SKSE Menu Framework, under Dynamic Terrain Deformation");
+		} else {
+			logger::info("Settings page: not added, {}", why);
 		}
 	}
 }
