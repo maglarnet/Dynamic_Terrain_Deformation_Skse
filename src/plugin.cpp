@@ -6,6 +6,7 @@
 #include "Clipmap.h"
 #include "Globals.h"
 #include "Hooks.h"
+#include "LogFile.h"
 #include "MagicImpacts.h"
 #include "Settings.h"
 #include "ShaderRegistry.h"
@@ -15,32 +16,15 @@
 
 namespace
 {
-	void InitLogging()
-	{
-		auto path = SKSE::log::log_directory();
-		if (!path) {
-			return;
-		}
-
-		*path /= std::format("{}.log", SKSE::PluginDeclaration::GetSingleton()->GetName());
-
-		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
-		auto log = std::make_shared<spdlog::logger>("global", std::move(sink));
-
-		log->set_level(spdlog::level::info);
-		log->flush_on(spdlog::level::info);
-
-		spdlog::set_default_logger(std::move(log));
-		spdlog::set_pattern("[%H:%M:%S.%e] [%l] %v");
-	}
-
 	void OnDataLoaded()
 	{
 		Settings::Load();
 
 		Surfaces::LoadProfiles();
 
-		if (!globals::Initialize()) {
+		const bool ready = globals::Initialize();
+		LogFile::System();
+		if (!ready) {
 			logger::error("D3D device/context unavailable - renderer work disabled");
 			return;
 		}
@@ -84,8 +68,8 @@ SKSEPluginInfo(
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-	InitLogging();
-	SKSE::Init(a_skse);
+	LogFile::Open();
+	SKSE::Init(a_skse, false);
 
 	SKSE::AllocTrampoline(1 << 8);
 

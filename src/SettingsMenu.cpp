@@ -3,6 +3,7 @@
 
 #include "PCH.h"
 
+#include "LogFile.h"
 #include "Settings.h"
 #include "SettingsMenu.h"
 #include "SettingsPage.h"
@@ -122,22 +123,23 @@ namespace SettingsMenu
 			ui.popID();
 		}
 
-		void Section(const char* a_title, Group a_group, float a_em)
+		bool Section(const char* a_title, Group a_group, float a_em)
 		{
 			ui.spacing();
 			if (!ui.collapsingHeader(a_title, kDefaultOpen)) {
-				return;
+				return false;
 			}
 			const bool deforming = g_shown[0] != 0.0f;
 			for (size_t i = 0; i < kItems.size(); ++i) {
 				if (kItems[i].group != a_group) {
 					continue;
 				}
-				const bool idle = i != 0 && (!deforming || (!g_raising && kItems[i].key == "SnowRaiseHeight"sv));
+				const bool idle = i != 0 && a_group != Group::kReport && (!deforming || (!g_raising && kItems[i].key == "SnowRaiseHeight"sv));
 				ui.beginDisabled(idle);
 				Row(i, a_em);
 				ui.endDisabled();
 			}
+			return true;
 		}
 
 		void __stdcall Render()
@@ -161,6 +163,11 @@ namespace SettingsMenu
 			Section("Snow and tracks", Group::kSnow, em);
 			Section("Kicked-up snow", Group::kKicked, em);
 			Section("Performance", Group::kPerformance, em);
+			if (Section("Reporting a problem", Group::kReport, em)) {
+				Wrapped("When you report a problem, include the log: switch this on, play until the problem happens again, "
+						"then send the file below. After a crash, send the crash log too.");
+				Wrapped(LogFile::Place().c_str());
+			}
 		}
 
 		void Show()
@@ -251,13 +258,29 @@ namespace SettingsMenu
 			}
 
 			const float before = item.read();
-			Settings::Change(item.key, SettingsPage::Text(item, change.value));
+			const auto  wanted = SettingsPage::Text(item, change.value);
+			const bool  logging = Settings::enableLogging;
+			Settings::Change(item.key, wanted);
+			if (item.also) {
+				Settings::Change(item.also, wanted);
+			}
+			if (Settings::enableLogging != logging) {
+				Settings::ApplyLogLevel();
+				std::string all;
+				for (const auto& each : kItems) {
+					all += std::format(" {}={}", each.key, SettingsPage::Text(each, each.read()));
+				}
+				logger::info("Settings page, now:{}", all);
+			}
 			if (item.read() != before) {
 				then |= item.then;
 			}
 			if (change.save) {
 				const auto text = SettingsPage::Text(item, item.read());
-				const auto why = Settings::Save(item.key, text);
+				auto       why = Settings::Save(item.key, text);
+				if (why.empty() && item.also) {
+					why = Settings::Save(item.also, text);
+				}
 				saved = true;
 				if (why.empty()) {
 					logger::info("Settings page: {} = {}", item.key, text);

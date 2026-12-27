@@ -26,6 +26,7 @@ namespace SettingsPage
 		kSnow,
 		kKicked,
 		kPerformance,
+		kReport,
 	};
 
 	struct Item
@@ -39,6 +40,7 @@ namespace SettingsPage
 		const char* format;
 		unsigned    then;
 		float (*read)();
+		const char* also{ nullptr };
 	};
 
 	inline constexpr std::array kItems{
@@ -71,6 +73,11 @@ namespace SettingsPage
 			"People, animals and bodies also leave tracks farther from you, up to 2304 units instead of 576. Costs "
 			"more where there are many of them.",
 			Group::kPerformance, 0, 0, 1, nullptr, kNothing, [] { return Settings::enableExtendedActorRange ? 1.0f : 0.0f; } },
+
+		Item{ "EnableLogging", "Write a log",
+			"Writes what the mod is doing to a file, for problem reports. Leave it off otherwise. The file starts over "
+			"each time the game starts.",
+			Group::kReport, 0, 0, 1, nullptr, kNothing, [] { return Settings::enableLogging ? 1.0f : 0.0f; }, "EnableProfiler" },
 	};
 
 	inline std::string Text(const Item& a_item, float a_value)

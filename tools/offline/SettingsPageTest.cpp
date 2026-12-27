@@ -110,6 +110,9 @@ namespace
 			Check(!shipped.empty() && end != shipped.c_str() && SettingsPage::Text(item, value) == standard,
 				std::format("{}: Reset gives the shipped INI's value ({} and {})", item.key, standard, shipped));
 			Check(SettingsPage::Text(item, item.read()) == standard, std::format("{}: and the plugin's own default", item.key));
+			if (item.also) {
+				Check(Shipped(text, item.also) == standard, std::format("{}: and {} is shipped with the same", item.key, item.also));
+			}
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}

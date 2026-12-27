@@ -26,6 +26,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/MagicImpacts.cpp
     src/Hooks.cpp
     src/ObjectStamps.cpp
+    src/LogFile.cpp
     src/Profiler.cpp
     src/ShaderReflection.cpp
     src/ShaderRegistry.cpp
@@ -118,6 +119,12 @@ if(BUILD_OFFLINE_TOOLS)
     target_compile_features(SettingsPageTest PRIVATE cxx_std_23)
     target_link_libraries(SettingsPageTest PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)
     target_compile_definitions(SettingsPageTest PRIVATE SHIPPED_INI="${CMAKE_CURRENT_SOURCE_DIR}/dist/NMN_DeformableTerrain.ini")
+
+    find_package(spdlog CONFIG REQUIRED)
+    add_executable(LogSinkTest tools/offline/LogSinkTest.cpp)
+    target_include_directories(LogSinkTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(LogSinkTest PRIVATE cxx_std_23)
+    target_link_libraries(LogSinkTest PRIVATE spdlog::spdlog)
 
     add_executable(PendingStateTest tools/offline/PendingStateTest.cpp)
     target_include_directories(PendingStateTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

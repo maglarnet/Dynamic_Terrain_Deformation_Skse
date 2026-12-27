@@ -5,6 +5,7 @@
 
 #include "Clipmap.h"
 #include "ActorStampRange.h"
+#include "LogFile.h"
 #include "Settings.h"
 #include "SettingsPage.h"
 #include "Shelter.h"
@@ -579,9 +580,7 @@ namespace Settings
 
 	void ApplyLogLevel()
 	{
-		if (auto logger = spdlog::default_logger(); logger) {
-			logger->set_level(enableLogging ? spdlog::level::info : spdlog::level::off);
-		}
+		LogFile::Write(enableLogging);
 	}
 
 	bool Change(const std::string& a_key, const std::string& a_value)
@@ -643,6 +642,7 @@ namespace Settings
 		snowStampRimSpan = snowStampReposeRate = snowStampRimNoise =
 			snowStampRimLean = snowStampChurn = -1.0f;
 
+		std::string known, unknown;
 		std::string line;
 		while (std::getline(file, line)) {
 			const auto trimmed = Trim(line);
@@ -664,10 +664,15 @@ namespace Settings
 			}
 			const auto value = Trim(body);
 
-			Change(key, value);
+			(Change(key, value) ? known : unknown) += std::format(" {}={}", key, value);
 		}
 
 		ApplyLogLevel();
+
+		logger::info("INI:{}", known);
+		if (!unknown.empty()) {
+			logger::info("INI: not settings of this version:{}", unknown);
+		}
 
 		logger::info(
 			"Settings: EnableTessellation={} EnableDepthPass={} Winding={} MaxFactor={} "
