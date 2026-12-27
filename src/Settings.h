@@ -63,7 +63,7 @@ namespace Settings
 
 	inline int snowCoverageBudget{ 2048 };
 
-	inline float snowTrenchDepth{ 0.5f };
+	inline float snowTrenchDepth{ 0.35f };
 
 	inline float snowTrenchCoverage{ 0.95f };
 

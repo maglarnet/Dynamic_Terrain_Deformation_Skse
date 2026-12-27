@@ -50,7 +50,7 @@ namespace SettingsPage
 			Group::kSnow, 35, 0, 100, "%.0f", kShaders | kSnowCells, [] { return Settings::snowRaiseHeight; } },
 		Item{ "SnowTrenchDepth", "Track depth",
 			"How deep legs sink into raised snow: 1 is down to the ground. Only new tracks change.",
-			Group::kSnow, 0.5f, 0, 1, "%.2f", kNothing, [] { return Settings::snowTrenchDepth; } },
+			Group::kSnow, 0.35f, 0, 1, "%.2f", kNothing, [] { return Settings::snowTrenchDepth; } },
 		Item{ "BlendStrength", "Ground in tracks",
 			"How much of the ground shows through in tracks: 0 keeps tracks in snow white. No effect with "
 			"Community Shaders 2.1.5 or newer.",

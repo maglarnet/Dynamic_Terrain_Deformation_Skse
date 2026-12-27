@@ -259,7 +259,7 @@ namespace Settings
 		} else if (key == "LogStaticProbe") {
 			logStaticProbe = AsBool(value);
 		} else if (key == "SnowTrenchDepth") {
-			snowTrenchDepth = Clamped(key, AsFloat(key, value, 0.5f), 0.0f, 4.0f);
+			snowTrenchDepth = Clamped(key, AsFloat(key, value, 0.35f), 0.0f, 4.0f);
 		} else if (key == "SnowTrenchCoverage") {
 			snowTrenchCoverage = Clamped(key, AsFloat(key, value, 0.95f), 0.5f, 0.95f);
 		} else if (key == "SnowGroundFloor") {
