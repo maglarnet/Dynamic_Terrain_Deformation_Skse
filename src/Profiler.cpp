@@ -589,8 +589,9 @@ namespace Profiler
 			const float depthRouted = count(Count::kDepthRouted);
 
 			logger::info("  Routing colour    seen {:5.1f}  culled {:5.1f}  routed {:5.1f} "
-						 "draws/frame",
-				count(Count::kLandscapeSeen), count(Count::kLandscapeCulled), colourRouted);
+						 "draws/frame  (+{:.1f} into the shader pack's land tiles left alone)",
+				count(Count::kLandscapeSeen), count(Count::kLandscapeCulled), colourRouted,
+				count(Count::kLandscapeTiles));
 			logger::info("  Routing depth     seen {:5.1f}  culled {:5.1f}  routed {:5.1f} "
 						 "draws/frame  (+{:.1f} shadow-map draws left vanilla)",
 				count(Count::kDepthSeen), count(Count::kDepthCulled), depthRouted,

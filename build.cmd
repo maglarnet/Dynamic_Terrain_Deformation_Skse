@@ -71,6 +71,10 @@ if exist "%BUILD%\ShaderRegistryTest.exe" (
     "%BUILD%\ShaderRegistryTest.exe" || exit /b 1
 )
 
+if exist "%BUILD%\PendingStateTest.exe" (
+    "%BUILD%\PendingStateTest.exe" || exit /b 1
+)
+
 if exist "%BUILD%\StampSurfaceTest.exe" (
     "%BUILD%\StampSurfaceTest.exe" || exit /b 1
 )

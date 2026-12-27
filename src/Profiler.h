@@ -25,6 +25,7 @@ namespace Profiler
 		kLandscapeSeen,
 		kLandscapeCulled,
 		kLandscapeRouted,
+		kLandscapeTiles,
 
 		kDepthSeen,
 		kDepthCulled,

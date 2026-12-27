@@ -109,6 +109,11 @@ if(BUILD_OFFLINE_TOOLS)
     target_compile_features(SnowHeightMapTest PRIVATE cxx_std_23)
     target_link_libraries(SnowHeightMapTest PRIVATE d3d11.lib d3dcompiler.lib)
 
+    add_executable(PendingStateTest tools/offline/PendingStateTest.cpp)
+    target_include_directories(PendingStateTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(PendingStateTest PRIVATE cxx_std_23)
+    target_link_libraries(PendingStateTest PRIVATE d3d11.lib d3dcompiler.lib)
+
     add_executable(StampSurfaceTest tools/offline/StampSurfaceTest.cpp)
     add_executable(TerrainProcessingGuardTest tools/offline/TerrainProcessingGuardTest.cpp)
     target_include_directories(TerrainProcessingGuardTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

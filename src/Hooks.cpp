@@ -9,6 +9,7 @@
 #include "BloodDecals.h"
 #include "BloodRoutingGate.h"
 #include "Clipmap.h"
+#include "PendingState.h"
 #include "AuthoredSnow.h"
 #include "Globals.h"
 #include "Hooks.h"
@@ -524,6 +525,46 @@ namespace Hooks
 			return perspective;
 		}
 
+		template <class Use>
+		bool WithEngineState(Use a_use)
+		{
+			auto* shadowState = RE::BSGraphics::RendererShadowState::GetSingleton();
+			auto* context = globals::d3d::context;
+			if (!shadowState || !context) {
+				return false;
+			}
+			return REL::Module::IsVR() ? a_use(context, shadowState->GetVRRuntimeData()) :
+			                             a_use(context, shadowState->GetRuntimeData());
+		}
+
+		bool DrawnIntoTextureTile()
+		{
+			const bool tile = WithEngineState([](ID3D11DeviceContext* a_context, auto& a_state) {
+				return PendingState::IntoTextureTile(a_context, a_state.stateUpdateFlags.underlying());
+			});
+			static bool reported = false;
+			if (tile && !reported) {
+				reported = true;
+				logger::info("Land tiles: the shader pack draws the land from above into its own textures; those draws stay its own");
+			}
+			return tile;
+		}
+
+		bool Route(uint64_t a_vertexDesc, const Reflection::Signature& a_signature,
+			Tessellation::Mode a_mode, const Tessellation::DrawMaterial& a_material)
+		{
+			WithEngineState([](ID3D11DeviceContext* a_context, auto& a_state) {
+				auto  pending = a_state.stateUpdateFlags.underlying();
+				auto& topology = reinterpret_cast<D3D11_PRIMITIVE_TOPOLOGY&>(a_state.topology);
+				if (!PendingState::SettleTopology(a_context, pending, topology)) {
+					return false;
+				}
+				a_state.stateUpdateFlags = static_cast<RE::BSGraphics::ShaderFlags>(pending);
+				return true;
+			});
+			return Tessellation::BeginDraw(a_vertexDesc, a_signature, a_mode, a_material);
+		}
+
 		void LogBounds(RE::BSRenderPass* a_pass)
 		{
 			if (!Settings::logDraws) {
@@ -626,7 +667,7 @@ namespace Hooks
 
 				if (supported) {
 					if (const auto* signature = SignatureFor(info)) {
-						routed = Tessellation::BeginDraw(info.vertexDesc, *signature, Tessellation::Mode::kBloodDecal, {});
+						routed = Route(info.vertexDesc, *signature, Tessellation::Mode::kBloodDecal, {});
 					}
 				}
 			}
@@ -657,7 +698,7 @@ namespace Hooks
 			if (gs) { gs->Release(); }
 			if (!supported) { return; }
 			if (const auto* signature = SignatureFor(info)) {
-				if (Tessellation::BeginDraw(info.vertexDesc, *signature, Tessellation::Mode::kAuthoredSnow, {})) {
+				if (Route(info.vertexDesc, *signature, Tessellation::Mode::kAuthoredSnow, {})) {
 					static bool reported{};
 					if (!reported) { reported = true; logger::info("Snow meshes: first draw routed ('{}', dents from the land's field on its own surface)", pass->geometry ? pass->geometry->name.c_str() : ""); }
 				}
@@ -705,7 +746,7 @@ namespace Hooks
 						Profiler::Tally(Profiler::Count::kStaticSeen);
 
 						if (const auto* signature = SignatureFor(info)) {
-							if (Tessellation::BeginDraw(info.vertexDesc, *signature,
+							if (Route(info.vertexDesc, *signature,
 										Tessellation::Mode::kStaticProbe, {})) {
 								Profiler::Tally(Profiler::Count::kStaticRouted);
 								LogProbedStatic(a_pass, ref);
@@ -717,6 +758,11 @@ namespace Hooks
 
 
 				if (!info.isNearLand) {
+					return;
+				}
+
+				if (DrawnIntoTextureTile()) {
+					Profiler::Tally(Profiler::Count::kLandscapeTiles);
 					return;
 				}
 
@@ -739,7 +785,7 @@ namespace Hooks
 					surfaces.revealUnderSnow ? Settings::snowRevealStrength : 1.0f;
 
 				if (const auto* signature = SignatureFor(info)) {
-					if (Tessellation::BeginDraw(info.vertexDesc, *signature,
+					if (Route(info.vertexDesc, *signature,
 							Tessellation::Mode::kLandscape, material)) {
 						Profiler::Tally(Profiler::Count::kLandscapeRouted);
 					}
@@ -804,7 +850,7 @@ namespace Hooks
 					auto* ref = RefForPass(a_pass);
 					if (ref && !ref->As<RE::Actor>()) {
 						if (const auto* signature = SignatureFor(info)) {
-							Tessellation::BeginDraw(info.vertexDesc, *signature,
+							Route(info.vertexDesc, *signature,
 									Tessellation::Mode::kStaticProbe, {});
 						}
 						return;
@@ -833,7 +879,7 @@ namespace Hooks
 					return;
 				}
 
-				if (Tessellation::BeginDraw(
+				if (Route(
 						info.vertexDesc, *signature, Tessellation::Mode::kLandscape, {})) {
 					Profiler::Tally(Profiler::Count::kDepthRouted);
 				}
