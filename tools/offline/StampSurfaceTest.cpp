@@ -1088,6 +1088,41 @@ static void TestActorSnowHeight()
 	std::puts("PASS snow height: surface above the root, zero without snow, below the root or not finite");
 }
 
+void TestForgottenRoads()
+{
+	constexpr uint32_t S = 64;
+	constexpr int32_t  baseX = -70, baseY = 130;
+	using Roads = RoadSnowMask::Cache<S>;
+	const auto keepOf = [&](const Roads& roads) {
+		std::vector<uint8_t> keep(S * S);
+		RoadSnowMask::Keep<S>(roads.Data(), keep.data(), 1.5f, 2, [&](uint32_t i) {
+			return roads.Contains(baseX + static_cast<int32_t>((i % S - static_cast<uint32_t>(baseX)) & (S - 1)), baseY + static_cast<int32_t>((i / S - static_cast<uint32_t>(baseY)) & (S - 1)));
+		});
+		return keep;
+	};
+	auto seen = std::make_unique<Roads>(), never = std::make_unique<Roads>();
+	const auto bare = keepOf(*seen);
+	Require(std::all_of(bare.begin(), bare.end(), [](uint8_t v) { return v == 255; }), "Without roads all snow is kept");
+	// A road that stays, and beside it one that was only there in a half-loaded picture.
+	for (int32_t y = 0; y < 20; ++y) {
+		seen->Add(baseX + 10, baseY + y, 200);
+		never->Add(baseX + 10, baseY + y, 200);
+	}
+	const auto wanted = keepOf(*never);
+	for (int32_t y = 0; y < 20; ++y) { Require(seen->Add(baseX + 13, baseY + y, 255), "A road found is a change"); }
+	Require(keepOf(*seen) != wanted, "The second road clears snow");
+	Require(!seen->Remove(baseX + 13 + static_cast<int32_t>(S), baseY) && seen->Contains(baseX + 13, baseY), "Ground a window away must not take the road with it");
+	for (int32_t y = 0; y < 20; ++y) {
+		Require(seen->Remove(baseX + 13, baseY + y) && !seen->Contains(baseX + 13, baseY + y), "Read again as plain ground, the road goes");
+		Require(!seen->Remove(baseX + 13, baseY + y), "Plain ground read again is no change");
+	}
+	Require(keepOf(*seen) == wanted, "The snow must come back as if the road had never been there, and the other road stay");
+	for (int32_t y = 0; y < 20; ++y) { Require(seen->Remove(baseX + 10, baseY + y), "The last road goes too"); }
+	Require(keepOf(*seen) == bare, "With the last road gone all snow is kept again");
+	Require(seen->Add(baseX + 13, baseY, 255) && seen->Contains(baseX + 13, baseY), "A road that comes back is found again");
+	std::puts("PASS forgotten roads: ground read again without its road gets its snow back, to the byte; neighbours and other windows are left alone");
+}
+
 int main(int argc, char** argv)
 {
 	try {
@@ -1427,6 +1462,7 @@ int main(int argc, char** argv)
 			}
 		}
 		std::puts("PASS small arrow dents: visibility, radius, depth and repeated contact on snow and ground");
+		TestForgottenRoads();
 		CheckGroundFloor(field);
 		CheckMeshSurfaces(field);
 		field.Clear();
