@@ -360,6 +360,8 @@ namespace Settings
 			blendFullDepth = std::max(AsFloat(key, value, 4.0f), 0.01f);
 		} else if (key == "EnableSurfaceMaterial") {
 			enableSurfaceMaterial = AsBool(value);
+		} else if (key == "ShaderPackLightingCompat") {
+			shaderPackLightingCompat = AsBool(value);
 		} else if (key == "EnableSurfaceClassification") {
 			enableSurfaceClassification = AsBool(value);
 		} else if (key == "LogSurfaceClassification") {
@@ -686,6 +688,9 @@ namespace Settings
 			cullDistantDraws, cullMargin, debugBlendLayer, recomputeNormals, normalGradientEpsilon,
 			logGeneratedShaders, enableSurfaceMaterial, enableSurfaceClassification,
 			blendStrength);
+
+		logger::info("Shader pack lighting: ShaderPackLightingCompat={} active={}",
+			shaderPackLightingCompat, ShaderPackLightingActive());
 
 		logger::info("Marks: depth={} decay={}/s | rim height={}*depth span={}*radius | "
 					 "oriented={} keyword={} length={} aspect={} separation={} | "
