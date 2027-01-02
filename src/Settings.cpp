@@ -286,6 +286,10 @@ namespace Settings
 			shelterHeight = Clamped(key, AsFloat(key, value, 1024.0f), 16.0f, 32768.0f);
 		} else if (key == "ShelterMeshCap") {
 			shelterMeshCap = AsBool(value);
+		} else if (key == "ShelterInitialFlat") {
+			shelterInitialFlat = AsBool(value);
+		} else if (key == "ShelterInstantInitialSnap") {
+			shelterInstantInitialSnap = AsBool(value);
 		} else if (key == "ExcludeRoadSnow") {
 			excludeRoadSnow = AsBool(value);
 		} else if (key == "RoadSnowMarginTexels") {
@@ -735,6 +739,9 @@ namespace Settings
 					 "fade={} | coverage budget={}/frame | camera clearance={}",
 			enableSnowRaise, snowRaiseHeight, snowRaiseWeather, snowRaiseDistance,
 			snowRaiseFadeBand, snowCoverageBudget, snowRaiseCameraClearance);
+
+		logger::info("Shelter: enabled={} | unchecked ground lies flat={} | first check shows at once={}",
+			enableShelter, shelterInitialFlat, shelterInstantInitialSnap);
 
 			if (enableStaticProbe) {
 				logger::warn("Trap 8 probe is ON: static meshes are routed through the hull "

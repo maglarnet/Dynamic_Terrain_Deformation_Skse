@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -41,6 +42,7 @@ namespace SceneCapture
 		{
 			Cell                             cell{};
 			std::unique_ptr<SceneTops::Tile> tile;
+			bool                             settled{};
 		};
 		std::array<Held, kSide * kSide> g_held;
 
@@ -249,6 +251,18 @@ namespace SceneCapture
 			if (geometry && a_search.seen.insert(geometry).second) { AddMesh(*geometry, a_owner, a_search); }
 		}
 
+		struct Heading
+		{
+			float x{}, y{};
+		};
+		Heading Ahead()
+		{
+			const auto* camera = RE::PlayerCamera::GetSingleton();
+			const float yaw = camera ? camera->GetRuntimeData2().yaw : std::numeric_limits<float>::quiet_NaN();
+			const float angle = std::isfinite(yaw) ? yaw : globals::game::player->GetAngleZ();
+			return { std::sin(angle), std::cos(angle) };
+		}
+
 		struct Loaded
 		{
 			Cell               key;
@@ -305,8 +319,9 @@ namespace SceneCapture
 			if (auto& held = SlotOf(a_gone); held.cell == a_gone) { held.tile.reset(); }
 		});
 
-		Cell key;
-		if (!g_gpu.CanBegin() || !g_schedule.Pick(now, a_player.x, a_player.y, key)) { return; }
+		Cell       key;
+		const auto ahead = Ahead();
+		if (!g_gpu.CanBegin() || !g_schedule.Pick(now, a_player.x, a_player.y, ahead.x, ahead.y, key)) { return; }
 
 		const auto     started = Steady::now();
 		constexpr float margin = 2 * SceneTops::kTexel;
@@ -338,7 +353,7 @@ namespace SceneCapture
 		if (g_schedule.Walked(key, search.counts.meshes, now)) {
 			g_stats.last = search.counts;
 			g_stats.lastCell = key;
-			g_gpu.Begin(key, search.baseZ, std::move(search.meshes), std::move(search.objects));
+			g_gpu.Begin(key, search.baseZ, std::move(search.meshes), std::move(search.objects), g_schedule.Settled(key));
 		}
 	}
 
@@ -371,13 +386,13 @@ namespace SceneCapture
 			++g_stats.drawn;
 			const auto*   before = TileOf(each.cell);
 			const int32_t x0 = each.cell.x * static_cast<int32_t>(SceneTops::kPoints), y0 = each.cell.y * static_cast<int32_t>(SceneTops::kPoints);
-			for (uint32_t i = 0; i < SceneTops::kPoints * SceneTops::kPoints; ++i) {
-				if (before && !SceneTops::Changed(*before, each.tile, i)) { continue; }
-				g_stats.changedLater += before != nullptr;
-				g_changed.push_back({ x0 + static_cast<int32_t>(i % SceneTops::kPoints), y0 + static_cast<int32_t>(i / SceneTops::kPoints) });
-			}
 			auto& held = SlotOf(each.cell);
+			SceneTops::ListChanges(before, held.settled, each.tile, [&](uint32_t i, bool guessed) {
+				g_stats.changedLater += before != nullptr;
+				g_changed.push_back({ x0 + static_cast<int32_t>(i % SceneTops::kPoints), y0 + static_cast<int32_t>(i / SceneTops::kPoints), guessed });
+			});
 			held.cell = each.cell;
+			held.settled = each.settled;
 			held.tile = std::make_unique<SceneTops::Tile>(std::move(each.tile));
 		}
 		g_stats.worstCollectMs = std::max(g_stats.worstCollectMs, Since(started));

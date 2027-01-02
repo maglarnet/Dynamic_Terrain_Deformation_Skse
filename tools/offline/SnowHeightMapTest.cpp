@@ -5,6 +5,7 @@
 #include "OutputStateGuard.h"
 #include "SceneTops.h"
 #include "ShelterQueue.h"
+#include "ShelterTransition.h"
 
 #include <DirectXPackedVector.h>
 #include <chrono>
@@ -200,10 +201,13 @@ namespace
 		HeightCapture capture;
 		std::string   error;
 		Require(capture.Create(a_device.device.Get(), error), error);
+		constexpr int                  count = 4000;
+		constexpr uint32_t             stepsEach = (count + HeightCapture::kDrawsPerStep - 1) / HeightCapture::kDrawsPerStep;
+		static_assert(count <= 64 * 64 && stepsEach > 1);
 		std::vector<CaptureMesh>       meshes;
 		std::vector<SceneTops::Object> objects;
 		const auto                     quad = a_device.Quad(1, false, {});
-		for (int i = 0; i < 1200; ++i) {
+		for (int i = 0; i < count; ++i) {
 			auto mesh = quad;
 			mesh.object = static_cast<uint16_t>(i + 1);
 			mesh.rows = Flat(32.0f + 64.0f * (i % 64), 32.0f + 64.0f * (i / 64), 60, 60, static_cast<float>(i));
@@ -219,7 +223,7 @@ namespace
 				++steps;
 			}
 		}
-		Require(!capture.CanBegin() && steps == 3 * HeightCapture::kStaging && drawn == 1200 * HeightCapture::kStaging, "Drawing must keep to its share a step");
+		Require(!capture.CanBegin() && steps == stepsEach * HeightCapture::kStaging && drawn == count * HeightCapture::kStaging, "Drawing must keep to its share a step");
 		std::vector<CapturedTile> tiles;
 		capture.Collect(a_device.context.Get(), tiles);
 		Require(tiles.empty(), "Nothing is asked back in the frame it was drawn");
@@ -230,7 +234,7 @@ namespace
 		}
 		Require(tiles.size() == HeightCapture::kStaging, "Every tile must come back");
 		for (const auto& each : tiles) {
-			for (int i = 0; i < 1200; ++i) {
+			for (int i = 0; i < count; ++i) {
 				Require(each.tile.points[i].object == i + 1 && std::abs(each.tile.points[i].top - i) < 0.01f, "Each mesh must land on its own point");
 			}
 		}
@@ -336,10 +340,13 @@ namespace
 		const float x = 2.5f * 4096, y = 2.5f * 4096;
 		Cell        cell;
 		Require(schedule.Pick(10, x, y, cell) && cell == Cell{ 2, 2 }, "The player's own cell comes first");
-		Require(!schedule.Walked(cell, 50, 10) && schedule.Pick(10, x, y, cell) && cell != Cell{ 2, 2 }, "A first walk settles nothing");
+		Require(schedule.Walked(cell, 50, 10), "What has loaded is drawn on the first walk");
+		for (int i = 0; i < 24; ++i) {
+			Require(schedule.Pick(10.3f, x, y, cell) && cell != Cell{ 2, 2 }, "Cells without a tile go before one drawn in part");
+			Require(schedule.Walked(cell, 5, 10.3f), "Each is drawn with what it has");
+		}
 		Require(schedule.Pick(10.3f, x, y, cell) && cell == Cell{ 2, 2 } && !schedule.Walked(cell, 60, 10.3f), "A cell still loading is walked again");
-		Require(schedule.Pick(10.6f, x, y, cell) && cell == Cell{ 2, 2 } && schedule.Walked(cell, 60, 10.6f), "Two walks that agree draw the cell");
-		Require(schedule.Pick(13, x, y, cell) && cell != Cell{ 2, 2 }, "Cells without a tile go before a redrawing");
+		Require(schedule.Pick(10.6f, x, y, cell) && cell == Cell{ 2, 2 } && schedule.Walked(cell, 60, 10.6f), "Two walks that agree draw the whole cell");
 		for (int i = 0; i < 200 && schedule.Pick(13 + i * 0.01f, x, y, cell); ++i) { schedule.Walked(cell, 5, 13 + i * 0.01f); }
 		uint32_t draws = 0;
 		float    now = 20;
@@ -355,9 +362,101 @@ namespace
 		SceneTops::Schedule restless;
 		restless.Sync({ { 0, 0 } }, 0, leave);
 		uint32_t walks = 1;
-		for (float at = 0; !(restless.Pick(at, 0, 0, cell) && restless.Walked(cell, walks, at)); at += 0.3f) { Require(++walks < 100, "A restless cell must be drawn in the end"); }
+		Require(restless.Pick(0, 0, 0, cell) && restless.Walked(cell, 100 + walks, 0), "A restless cell is drawn with what it has");
+		for (float at = 0.3f; ++walks, !(restless.Pick(at, 0, 0, cell) && restless.Walked(cell, 100 + walks, at)); at += 0.3f) { Require(walks < 100, "A restless cell must be drawn in the end"); }
 		Require(walks == SceneTops::Schedule::kMostWalks, "A restless cell waits its walks out");
-		std::puts("PASS schedule: nearest first, settled cells only, redrawings, lost and dropped cells");
+		std::puts("PASS schedule: nearest first, cells without a tile before the rest, redrawings, lost and dropped cells");
+	}
+
+	void TestFirstDrawings()
+	{
+		struct Walk { uint32_t meshes; bool drawn; };
+		const auto run = [](const char* a_what, std::initializer_list<Walk> a_walks) {
+			SceneTops::Schedule schedule;
+			schedule.Sync({ { 0, 0 } }, 0, [](Cell) {});
+			Cell  cell;
+			float now = 0;
+			for (const auto& walk : a_walks) {
+				Require(schedule.Pick(now, 0, 0, cell) && schedule.Walked(cell, walk.meshes, now) == walk.drawn, std::format("{}: at {:.2f} s with {} meshes", a_what, now, walk.meshes));
+				now += SceneTops::Schedule::kWalkAgain;
+			}
+			Require(!schedule.Pick(now, 0, 0, cell), std::format("{}: a settled cell rests", a_what));
+			now += SceneTops::Schedule::kDrawAgain[0];
+			Require(schedule.Pick(now, 0, 0, cell) && schedule.Walked(cell, a_walks.end()[-1].meshes, now), std::format("{}: and is drawn again later", a_what));
+		};
+		run("a cell all there", { { 100, true }, { 100, true } });
+		run("an empty cell", { { 0, false }, { 0, true } });
+		run("a cell that starts empty", { { 0, false }, { 40, true }, { 40, true } });
+		run("a cell loading fast", { { 10, true }, { 25, true }, { 60, true }, { 60, true } });
+		run("a cell loading slowly", { { 10, true }, { 15, false }, { 19, false }, { 20, true }, { 21, false }, { 21, true } });
+		run("a cell that loses something", { { 100, true }, { 90, false }, { 90, true } });
+		run("a cell that swaps some for others", { { 100, true }, { 90, false }, { 100, false }, { 100, true } });
+
+		SceneTops::Schedule lost;
+		lost.Sync({ { 0, 0 } }, 0, [](Cell) {});
+		Cell cell;
+		Require(lost.Pick(0, 0, 0, cell) && lost.Walked(cell, 100, 0) && !lost.Pick(0.1f, 0, 0, cell), "Drawn, the cell waits for its next walk");
+		lost.Lost(cell, 0.1f);
+		Require(lost.Pick(0.1f, 0, 0, cell) && lost.Walked(cell, 100, 0.1f), "A first tile that was lost is drawn again, though nothing changed");
+		std::puts("PASS first drawings: at once with what has loaded, again when it doubles, always when it settles (100, 90, 100, 100 too); empty cells wait; lost tiles");
+	}
+
+	void TestLookingAhead()
+	{
+		std::vector<Cell> grid;
+		for (int x = -2; x <= 2; ++x) {
+			for (int y = -2; y <= 2; ++y) { grid.push_back({ x, y }); }
+		}
+		const auto order = [&](float a_x, float a_y, float a_forwardX, float a_forwardY, bool a_plain = false) {
+			SceneTops::Schedule schedule;
+			schedule.Sync(grid, 0, [](Cell) {});
+			std::vector<Cell> out;
+			Cell              cell;
+			while (a_plain ? schedule.Pick(0, a_x, a_y, cell) : schedule.Pick(0, a_x, a_y, a_forwardX, a_forwardY, cell)) {
+				schedule.Walked(cell, 1, 0);
+				out.push_back(cell);
+			}
+			return out;
+		};
+		const float middle = 0.5f * SceneTops::kCell;
+		for (const Cell ahead : { Cell{ 0, 1 }, Cell{ 1, 0 }, Cell{ 0, -1 }, Cell{ -1, 0 } }) {
+			const auto seen = order(middle, middle, static_cast<float>(ahead.x), static_cast<float>(ahead.y));
+			const auto rank = [&](Cell a_cell) { return std::find(seen.begin(), seen.end(), a_cell) - seen.begin(); };
+			Require(seen.size() == grid.size() && seen[0] == Cell{ 0, 0 } && seen[1] == ahead, "The player's own cell comes first, then the one ahead");
+			const Cell side{ ahead.y, ahead.x }, behind{ -ahead.x, -ahead.y };
+			for (const int across : { -1, 0, 1 }) {
+				for (const int along : { 1, 2 }) {
+					Require(rank({ ahead.x * along + side.x * across, ahead.y * along + side.y * across }) < rank(behind), "Ground in view comes before ground behind");
+				}
+			}
+		}
+		const auto standing = [](float a_x, float a_y) { return Cell{ static_cast<int32_t>(std::floor(a_x / SceneTops::kCell)), static_cast<int32_t>(std::floor(a_y / SceneTops::kCell)) }; };
+		uint32_t   edges = 0;
+		const std::array<float, 9> lines{ -SceneTops::kCell, -SceneTops::kCell - 0.5f, -SceneTops::kCell + 0.5f, -0.001f, 0.0f, 0.001f, SceneTops::kCell - 0.5f, SceneTops::kCell, SceneTops::kCell + 0.5f };
+		for (const float x : lines) {
+			for (const float y : lines) {
+				for (int turn = 0; turn < 16; ++turn, ++edges) {
+					const float angle = static_cast<float>(turn) * 0.3926991f;
+					Require(order(x, y, std::sin(angle), std::cos(angle))[0] == standing(x, y), std::format("On the line between cells, at ({}, {}), only the cell the player stands in is their own", x, y));
+				}
+			}
+		}
+		std::mt19937 rng(17);
+		const auto   random = [&](float a_from, float a_to) { return a_from + (a_to - a_from) * static_cast<float>(rng() % 10001) / 10000.0f; };
+		constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+		for (int round = 0; round < 2000; ++round) {
+			const float x = random(0, SceneTops::kCell), y = random(0, SceneTops::kCell), angle = random(-7, 7);
+			const auto  plain = order(x, y, 0, 0, true);
+			const Cell  own = standing(x, y);
+			for (size_t i = 1; i < plain.size(); ++i) {
+				const auto away = [&](Cell a_cell) { return std::hypot((a_cell.x + 0.5f) * SceneTops::kCell - x, (a_cell.y + 0.5f) * SceneTops::kCell - y); };
+				Require(away(plain[i - 1]) <= away(plain[i]), "Without a heading the nearest comes first, as before");
+			}
+			Require(order(x, y, 0, 0) == plain && order(x, y, nan, 1) == plain && order(x, y, std::numeric_limits<float>::infinity(), 0) == plain, "A heading that cannot be read changes nothing");
+			const auto aimed = order(x, y, std::sin(angle), std::cos(angle));
+			Require(aimed.size() == grid.size() && aimed[0] == own, "Whatever the heading, the own cell comes first and every cell gets its turn");
+		}
+		std::printf("PASS looking ahead: own cell, then the view, then behind; four headings, 2000 places, %u on the lines between cells; no heading is the old order\n", edges);
 	}
 
 	void TestWindowFindsAll()
@@ -457,7 +556,7 @@ namespace
 						it = arriving.erase(it);
 					}
 					Cell cell;
-					if (arriving.size() < 3 && schedule.Pick(now, x, y, cell) && schedule.Walked(cell, 100, now)) { arriving[cell] = frame + 5; }
+					if (arriving.size() < 3 && schedule.Pick(now, x, y, 0.8f, 0.6f, cell) && schedule.Walked(cell, 100, now)) { arriving[cell] = frame + 5; }
 
 					const uint32_t cells = allowance.Take(1.0 / fps, 24);
 					uint32_t       probes = 0;
@@ -495,6 +594,108 @@ namespace
 			}
 		}
 		std::puts("PASS play: loads and runs");
+	}
+
+	// A cell drawn while it loads, again once it is all there, and again after something in it has changed. What is
+	// shown of it must jump to what the whole cell says, and fade only to what changes after that.
+	void TestSettling()
+	{
+		using Window = ShelterQueue::Window<256>;
+		using ShelterQueue::Reading;
+		constexpr int     fps = 60;
+		constexpr uint8_t open = 255, floor = 40;
+		struct Seen { uint32_t jumps = 0, between = 0; float settledAt = -1; };
+		// Half the points have a floor from the start, half get it only with the whole cell; at 6 s those of a_later change.
+		const auto run = [&](bool a_snap, bool a_hadPartial, std::array<Seen, 2>& a_seen) {
+			auto window = std::make_unique<Window>();
+			window->Start(true, Window::kTotal);
+			window->Move(32, 32, [](uint32_t, float) {});
+			SceneTops::Schedule schedule;
+			schedule.Sync({ { 0, 0 } }, 0, [](Cell) {});
+			std::vector<bool>                checked(Window::kTotal);
+			std::unique_ptr<SceneTops::Tile> held;
+			bool                             heldSettled = false;
+			struct Place { int32_t x, y; bool guessed; };
+			const auto tileAt = [&](float a_now, bool a_whole) {
+				auto tile = std::make_unique<SceneTops::Tile>();
+				tile->objects = { { 0x10, false } };
+				for (uint32_t i = 0; i < SceneTops::kPoints * SceneTops::kPoints; ++i) {
+					const bool covered = a_now >= 6 ? i % 2 == 0 : a_whole && i % 2 == 1;
+					if (covered) { tile->points[i] = { 5.0f, 1 }; }
+				}
+				return tile;
+			};
+			constexpr uint32_t watched[2]{ 10 * 64 + 11, 10 * 64 + 12 };
+			std::array<float, 2> shown{ 255, 255 };
+			std::array<uint8_t, 2> target{ open, open };
+			for (int frame = 0; frame < 15 * fps; ++frame) {
+				const float now = static_cast<float>(frame) / fps;
+				Cell        cell;
+				// The cell has 10 meshes, then 15, which it keeps.
+				const uint32_t meshes = a_hadPartial && now < 0.2f ? 10u : 15u;
+				if (schedule.Pick(now, 0, 0, cell) && schedule.Walked(cell, meshes, now)) {
+					const bool settled = schedule.Settled(cell);
+					auto       tile = tileAt(now, meshes == 15);
+					std::vector<Place> places;
+					SceneTops::ListChanges(held.get(), heldSettled, *tile, [&](uint32_t i, bool a_guessed) {
+						places.push_back({ static_cast<int32_t>(i % SceneTops::kPoints), static_cast<int32_t>(i / SceneTops::kPoints), a_guessed });
+					});
+					held = std::move(tile);
+					heldSettled = settled;
+					ShelterTransition::TakeChanges(*window, checked, places);
+					if (settled && a_seen[0].settledAt < 0) { a_seen[0].settledAt = now; }
+				}
+				std::array<bool, 2> jumped{};
+				window->ReadCells(Window::kTotal, [&](uint32_t a_i, int32_t a_x, int32_t a_y) {
+					if (!held || SceneTops::CellOf(a_x, a_y) != Cell{ 0, 0 }) { return Reading::kLater; }
+					const bool valued = checked[a_i];
+					checked[a_i] = true;
+					for (size_t w = 0; w < 2; ++w) {
+						const uint32_t i = a_y * SceneTops::kPoints + a_x;
+						if (i != watched[w]) { continue; }
+						target[w] = held->points[i].object ? floor : open;
+						if (ShelterTransition::ShowsAtOnce(valued, a_snap, false)) {
+							jumped[w] = shown[w] != target[w];
+							shown[w] = target[w];
+						}
+					}
+					return Reading::kKnown;
+				});
+				for (size_t w = 0; w < 2; ++w) {
+					ShelterTransition::Advance(shown[w], target[w], ShelterTransition::Alpha(1.0f / fps));
+					a_seen[w].jumps += jumped[w];
+					const auto now8 = static_cast<uint8_t>(shown[w] + 0.5f);
+					a_seen[w].between += now8 != open && now8 != floor;
+				}
+			}
+			Require(std::abs(shown[0] - open) < 1 && std::abs(shown[1] - floor) < 1, "Every point must end at what the cell says last");
+		};
+		for (const bool partial : { true, false }) {
+			std::array<Seen, 2> seen{};
+			run(true, partial, seen);
+			// Point 0 gets its floor with the whole cell and loses it at 6 s; point 1 gets one at 6 s.
+			Require(seen[0].jumps == 1, std::format("What the whole cell says must show at once, {} ({} jumps)", partial ? "after a first guess too" : "drawn whole", seen[0].jumps));
+			Require(seen[0].between > fps / 4 && seen[1].jumps == 0 && seen[1].between > fps / 4, "What changes in a cell already known must fade");
+			Require(seen[0].between <= seen[1].between + 2, std::format("Only the later change may fade ({} and {} frames)", seen[0].between, seen[1].between));
+			std::array<Seen, 2> off{};
+			run(false, partial, off);
+			Require(off[0].jumps == 0 && off[0].between > seen[0].between + fps / 4, "With the snap off everything must fade");
+		}
+		std::puts("PASS settling: a guess from a cell still loading is put right in one frame, later changes fade, all fades with the snap off");
+	}
+
+	void TestSettledComesBack(Device& a_device)
+	{
+		HeightCapture capture;
+		std::string   error;
+		Require(capture.Create(a_device.device.Get(), error), error);
+		for (const auto& [x, settled] : { std::pair{ 1, false }, { 2, true }, { 3, false }, { 4, true } }) {
+			capture.Begin({ x, 0 }, 0, { a_device.Quad(1, false, Flat(512, 512, 1024, 1024, 20)) }, { { 0x10, false } }, settled);
+			const auto tiles = Drawn(a_device, capture);
+			Only(tiles);
+			Require(tiles[0].cell == Cell{ x, 0 } && tiles[0].settled == settled, "A tile must say whether its cell was all there");
+		}
+		std::puts("PASS a tile says whether its cell had finished loading");
 	}
 
 	void Timing(Device& a_device)
@@ -545,10 +746,14 @@ int main()
 		TestVertexDescriptions();
 		TestJudging();
 		TestSchedule();
+		TestFirstDrawings();
+		TestLookingAhead();
 		TestWindowFindsAll();
 		TestPlay();
+		TestSettling();
 		Device device;
 		TestTile(device);
+		TestSettledComesBack(device);
 		TestManyMeshes(device);
 		TestStateKept(device);
 		Timing(device);

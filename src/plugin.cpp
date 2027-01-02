@@ -102,7 +102,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			MagicImpacts::Reset();
 			Clipmap::InvalidateGather();
 			Shelter::InvalidateCPU();
-
+			SnowCoverage::RecheckSoon();
 		}
 	});
 

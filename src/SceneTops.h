@@ -167,6 +167,17 @@ namespace SceneTops
 		return false;
 	}
 
+	// The points a tile reads otherwise than the one before it. What a tile drawn while its cell was still
+	// loading said was a guess, and so was whatever stood in before the first tile.
+	template <class Out>
+	void ListChanges(const Tile* a_before, bool a_beforeSettled, const Tile& a_now, Out&& a_out)
+	{
+		const bool guessed = !a_before || !a_beforeSettled;
+		for (uint32_t i = 0; i < kPoints * kPoints; ++i) {
+			if (!a_before || Changed(*a_before, a_now, i)) { a_out(i, guessed); }
+		}
+	}
+
 	enum class Over
 	{
 		kOpen,
@@ -196,6 +207,7 @@ namespace SceneTops
 		static constexpr uint32_t             kMostWalks = 12;
 		static constexpr std::array<float, 3> kDrawAgain{ 2.0f, 8.0f, 20.0f };
 		static constexpr float                kLater = 60.0f;
+		static constexpr float                kAheadPull = 0.5f;
 
 		void Clear() { _cells.clear(); }
 
@@ -213,14 +225,25 @@ namespace SceneTops
 			for (const auto& cell : a_loaded) { _cells.try_emplace(cell, State{ a_now }); }
 		}
 
-		bool Pick(float a_now, float a_x, float a_y, Cell& a_out) const
+		bool Pick(float a_now, float a_x, float a_y, Cell& a_out) const { return Pick(a_now, a_x, a_y, 0.0f, 0.0f, a_out); }
+
+		// Cells without a tile first, then the player's own cell, then the nearest, where a cell
+		// straight ahead counts as half as far as it is and one behind as half as far again.
+		bool Pick(float a_now, float a_x, float a_y, float a_forwardX, float a_forwardY, Cell& a_out) const
 		{
+			const float length = std::hypot(a_forwardX, a_forwardY);
+			const bool  aimed = std::isfinite(length) && length > 1e-3f;
 			float best = std::numeric_limits<float>::infinity();
 			bool  found = false, foundNew = false;
 			for (const auto& [cell, state] : _cells) {
-				const bool fresh = !state.draws;
+				const bool fresh = !state.draws && !state.early;
 				if (state.due > a_now || (foundNew && !fresh)) { continue; }
-				const float distance = std::hypot((static_cast<float>(cell.x) + 0.5f) * kCell - a_x, (static_cast<float>(cell.y) + 0.5f) * kCell - a_y);
+				const float dx = (static_cast<float>(cell.x) + 0.5f) * kCell - a_x, dy = (static_cast<float>(cell.y) + 0.5f) * kCell - a_y;
+				float       distance = std::hypot(dx, dy);
+				if (aimed) {
+					const bool own = std::floor(a_x / kCell) == static_cast<float>(cell.x) && std::floor(a_y / kCell) == static_cast<float>(cell.y);
+					distance = own ? 0.0f : distance - kAheadPull * (dx * a_forwardX + dy * a_forwardY) / length;
+				}
 				if (!found || (fresh && !foundNew) || distance < best) {
 					found = true;
 					foundNew = fresh;
@@ -231,6 +254,9 @@ namespace SceneTops
 			return found;
 		}
 
+		// True when what the walk found is to be drawn. A cell still loading is drawn with what it
+		// has, and again each time that has doubled; an empty one waits until it stays empty. Once
+		// it settles it is always drawn: as many meshes as before need not be the same ones.
 		bool Walked(Cell a_cell, uint32_t a_meshes, float a_now)
 		{
 			const auto it = _cells.find(a_cell);
@@ -241,7 +267,9 @@ namespace SceneTops
 			++state.walks;
 			if (!state.settled) {
 				state.due = a_now + kWalkAgain;
-				return false;
+				if (!a_meshes || a_meshes < 2 * state.early) { return false; }
+				state.early = a_meshes;
+				return true;
 			}
 			state.due = a_now + (state.draws < kDrawAgain.size() ? kDrawAgain[state.draws] : kLater);
 			++state.draws;
@@ -250,7 +278,17 @@ namespace SceneTops
 
 		void Lost(Cell a_cell, float a_now)
 		{
-			if (const auto it = _cells.find(a_cell); it != _cells.end()) { it->second.due = a_now; }
+			if (const auto it = _cells.find(a_cell); it != _cells.end()) {
+				it->second.due = a_now;
+				it->second.early = 0;
+			}
+		}
+
+		// True once a cell's meshes are all there: what is drawn of it from now on is no guess.
+		bool Settled(Cell a_cell) const
+		{
+			const auto it = _cells.find(a_cell);
+			return it != _cells.end() && it->second.settled;
 		}
 
 		bool   Holds(Cell a_cell) const { return _cells.contains(a_cell); }
@@ -260,7 +298,7 @@ namespace SceneTops
 		struct State
 		{
 			float    due{};
-			uint32_t walks{}, draws{}, meshes{};
+			uint32_t walks{}, draws{}, meshes{}, early{};
 			bool     settled{};
 		};
 		std::map<Cell, State> _cells;

@@ -2,8 +2,7 @@
 // Copyright (c) 2026 NearMidnightNow (NMN).
 
 #include "PCH.h"
-#include "BoxFilter.h"
-#include "CoverageWorkQueue.h"
+#include "CoverageFill.h"
 #include <chrono>
 
 #include "Globals.h"
@@ -31,7 +30,7 @@ namespace SnowCoverage
 		ID3D11SamplerState*       g_sampler{ nullptr };
 		bool                      g_failed{ false };
 
-		std::vector<uint8_t> g_coverage;
+		CoverageFill::Window<kTexels> g_window{ kTexelSize };
 
 		std::vector<uint8_t>  g_smooth;
 		std::vector<uint32_t> g_rowSums;
@@ -40,17 +39,11 @@ namespace SnowCoverage
 
 		uint32_t g_shelterRevision{ 0 };
 
-		std::vector<int32_t> g_filledX;
-		std::vector<int32_t> g_filledY;
-
-		CoverageWorkQueue::Grid<kTexels> g_work;
-		std::vector<double> g_retryAt;
 		double g_retryTime{};
 
 		int32_t g_centreCellX{ 0 };
 		int32_t g_centreCellY{ 0 };
 
-		bool    g_dirty{ false };
 		bool    g_everFilled{ false };
 
 		bool g_reportedComplete{ false };
@@ -80,17 +73,13 @@ namespace SnowCoverage
 			return Fail("no device");
 		}
 
-		g_coverage.assign(static_cast<size_t>(kTexels) * kTexels, 0);
-		g_work.Reset();
-		g_retryAt.assign(g_coverage.size(), 0.0);
+		constexpr size_t cells = static_cast<size_t>(kTexels) * kTexels;
+		g_window.Forget();
 		g_retryTime = 0.0;
-		g_smooth.assign(g_coverage.size(), 0);
-		g_upload.assign(g_coverage.size(), 0);
-		g_rowSums.assign(g_coverage.size(), 0);
+		g_smooth.assign(cells, 0);
+		g_upload.assign(cells, 0);
+		g_rowSums.assign(cells, 0);
 		g_shelterRevision = 0;
-
-		g_filledX.assign(g_coverage.size(), -0x40000000);
-		g_filledY.assign(g_coverage.size(), -0x40000000);
 
 		D3D11_TEXTURE2D_DESC desc{};
 		desc.Width = kTexels;
@@ -145,10 +134,7 @@ namespace SnowCoverage
 
 	void Reset()
 	{
-		std::fill(g_filledX.begin(), g_filledX.end(), -0x40000000);
-		std::fill(g_filledY.begin(), g_filledY.end(), -0x40000000);
-		g_work.Reset();
-		std::fill(g_retryAt.begin(), g_retryAt.end(), 0.0);
+		g_window.Recheck();
 		g_retryTime = 0.0;
 		g_everFilled = false;
 		g_reportedComplete = false;
@@ -157,11 +143,12 @@ namespace SnowCoverage
 	void ForgetWindow()
 	{
 		Reset();
-		std::fill(g_coverage.begin(), g_coverage.end(), 0);
+		g_window.Forget();
 		std::fill(g_smooth.begin(), g_smooth.end(), 0);
 		std::fill(g_upload.begin(), g_upload.end(), 0);
-		g_dirty = true;
 	}
+
+	void RecheckSoon() { g_window.RecheckSoon(); }
 
 	namespace
 	{
@@ -170,13 +157,9 @@ namespace SnowCoverage
 		{
 			const int n = static_cast<int>(kTexels);
 			const int r = std::clamp(Settings::snowSeamTexels, 0, n / 4);
-			if (r <= 0) {
-				g_smooth = g_coverage;
-				return;
-			}
 
 			const auto started = Profiler::Ticks();
-			BoxFilter::Apply<kTexels>(g_coverage.data(), g_smooth.data(), g_rowSums.data(), r);
+			g_window.Smooth(g_smooth.data(), g_rowSums.data(), r);
 			Profiler::AddCpuTicks(Profiler::CpuScope::kCoverageFilter, Profiler::Ticks() - started);
 		}
 	}
@@ -225,10 +208,10 @@ namespace SnowCoverage
 		const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
 		const float delta = !paused && globals::game::deltaTime ? *globals::game::deltaTime : 0.0f;
 		if (std::isfinite(delta)) { g_retryTime += std::clamp(delta, 0.0f, 0.1f); }
-		g_work.Move(g_centreCellX, g_centreCellY, [](uint32_t index) { g_retryAt[index] = 0.0; });
-		const bool settledHere = g_work.Count() == 0;
+		g_window.Move(g_centreCellX, g_centreCellY);
+		const bool settledHere = g_window.Pending() == 0;
 
-		if (!g_dirty && !shelterMoved && settledHere) {
+		if (!g_window.Dirty() && !shelterMoved && settledHere) {
 			Profiler::AddCpuTicks(Profiler::CpuScope::kSnowCoverage,
 				Profiler::Ticks() - started);
 			return;
@@ -237,72 +220,49 @@ namespace SnowCoverage
 		const uint32_t budget = static_cast<uint32_t>(
 			std::max(Settings::snowCoverageBudget, 1));
 
-		uint32_t       queries = 0;
-		uint32_t       scanned = 0;
-
-		const uint32_t scanLimit = std::min(g_work.Count(), budget);
-		auto* tes = RE::TES::GetSingleton();
-		uint32_t misses = 0;
-		while (scanned < scanLimit) {
-			const uint32_t index = g_work.Pop();
-			++scanned;
-
-			const uint32_t tx = index & kMask;
-			const uint32_t ty = index / kTexels;
-
-			const int32_t cellX =
-				baseX + static_cast<int32_t>((tx - static_cast<uint32_t>(baseX)) & kMask);
-			const int32_t cellY =
-				baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(baseY)) & kMask);
-
-			if (g_filledX[index] == cellX && g_filledY[index] == cellY) {
-				continue;
-			}
-
-			if (g_retryTime < g_retryAt[index]) { g_work.Push(index); continue; }
+		auto*      tes = RE::TES::GetSingleton();
+		const auto look = [&](uint32_t index, int32_t cellX, int32_t cellY) {
 			RE::NiPoint3 probe{
 				(static_cast<float>(cellX) + 0.5f) * kTexelSize,
 				(static_cast<float>(cellY) + 0.5f) * kTexelSize,
 				position.z
 			};
-
-			++queries;
 			float landZ = 0.0f;
-			if (!tes || !tes->GetLandHeight(probe, landZ)) {
-				++misses;
-				g_retryAt[index] = g_retryTime + 0.5;
-				g_work.Push(index);
-				continue;
-			}
+			if (!tes || !tes->GetLandHeight(probe, landZ)) { return CoverageFill::Ground::kNotLoaded; }
 
 			probe.z = landZ;
-			const auto ground = Surfaces::GroundAt(probe);
-			const uint8_t coverage = ground.type == Surfaces::Type::kSnow ? 255 : 0;
-			if (Settings::logSnowCoverage && g_everFilled && g_coverage[index] != coverage) {
+			const bool snow = Surfaces::GroundAt(probe).type == Surfaces::Type::kSnow;
+			const uint8_t before = g_window.Coverage()[index], coverage = snow ? 255 : 0;
+			if (Settings::logSnowCoverage && g_everFilled && before != coverage) {
 				static uint32_t nearLines = 0;
 				const float distance = std::hypot(probe.x - position.x, probe.y - position.y);
 				if (distance < 1536.0f && nearLines < 64) {
 					++nearLines;
 					logger::info("SnowCoverage near change: {} to {}, {:.0f} units from the player at ({:.0f}, {:.0f})",
-						static_cast<int>(g_coverage[index]), static_cast<int>(coverage), distance, probe.x, probe.y);
+						static_cast<int>(before), static_cast<int>(coverage), distance, probe.x, probe.y);
 				}
 			}
-			g_coverage[index] = coverage;
-			g_filledX[index] = cellX;
-			g_filledY[index] = cellY;
-			g_dirty = true;
+			return snow ? CoverageFill::Ground::kSnow : CoverageFill::Ground::kBare;
+		};
+		using Clock = std::chrono::steady_clock;
+		const auto fillStarted = Clock::now();
+		const auto spentMs = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - fillStarted).count(); };
+		const auto filled = g_window.Fill(budget, g_retryTime, look, spentMs);
+		if (filled.first) {
+			logger::info("SnowCoverage: first look at this ground filled {} cells in {:.1f} ms, whole out to {:.0f} units, {} still to come",
+				filled.filled, spentMs(), static_cast<float>(g_window.KnownReach()) * kTexelSize, g_window.Pending());
 		}
 
-		Profiler::Tally(Profiler::Count::kCoverageLandQueries, queries);
-		Profiler::Tally(Profiler::Count::kCoverageLandMisses, misses);
-		Profiler::Tally(Profiler::Count::kCoveragePending, g_work.Count());
-		const bool complete = g_work.Count() == 0;
+		Profiler::Tally(Profiler::Count::kCoverageLandQueries, filled.looked);
+		Profiler::Tally(Profiler::Count::kCoverageLandMisses, filled.misses);
+		Profiler::Tally(Profiler::Count::kCoveragePending, g_window.Pending());
+		const bool complete = g_window.Pending() == 0;
 		const bool firstComplete = complete && !g_everFilled;
 		if (complete) { g_everFilled = true; }
 
-		if (g_dirty || shelterMoved) {
+		if (g_window.Dirty() || shelterMoved) {
 
-			if (g_dirty) {
+			if (g_window.Dirty()) {
 				Smooth();
 			}
 
@@ -317,7 +277,7 @@ namespace SnowCoverage
 						g_upload.data() + static_cast<size_t>(y) * kTexels, kTexels);
 				}
 				context->Unmap(g_texture, 0);
-				g_dirty = false;
+				g_window.Shown();
 
 				g_shelterRevision = shelterRevision;
 			}
@@ -330,7 +290,6 @@ namespace SnowCoverage
 			return;
 		}
 
-		using Clock = std::chrono::steady_clock;
 		static Clock::time_point backlogSince{};
 		static bool warned{};
 		if (complete) {

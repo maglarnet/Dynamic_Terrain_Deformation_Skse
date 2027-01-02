@@ -143,13 +143,14 @@ bool HeightCapture::CanBegin() const
 	return _ready && !_drawing && std::any_of(_staging.begin(), _staging.end(), [](const Staging& a_s) { return !a_s.taken; });
 }
 
-void HeightCapture::Begin(SceneTops::Cell a_cell, float a_baseZ, std::vector<CaptureMesh> a_meshes, std::vector<SceneTops::Object> a_objects)
+void HeightCapture::Begin(SceneTops::Cell a_cell, float a_baseZ, std::vector<CaptureMesh> a_meshes, std::vector<SceneTops::Object> a_objects, bool a_settled)
 {
 	if (!CanBegin()) { return; }
 	_slot = static_cast<uint32_t>(std::find_if(_staging.begin(), _staging.end(), [](const Staging& a_s) { return !a_s.taken; }) - _staging.begin());
 	auto& staging = _staging[_slot];
 	staging.taken = true;
 	staging.copied = false;
+	staging.settled = a_settled;
 	staging.cell = a_cell;
 	staging.baseZ = a_baseZ;
 	staging.list = std::move(a_objects);
@@ -250,6 +251,7 @@ void HeightCapture::Collect(ID3D11DeviceContext* a_context, std::vector<Captured
 		}
 		auto& out = a_out.emplace_back();
 		out.cell = staging.cell;
+		out.settled = staging.settled;
 		out.lost = FAILED(heightResult) || FAILED(objectResult);
 		if (!out.lost) {
 			out.tile.objects = std::move(staging.list);

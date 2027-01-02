@@ -25,14 +25,14 @@ struct CaptureMesh
 struct CapturedTile
 {
 	SceneTops::Cell cell;
-	bool            lost{};
+	bool            lost{}, settled{};
 	SceneTops::Tile tile;
 };
 
 class HeightCapture
 {
 public:
-	static constexpr uint32_t kDrawsPerStep = 512;
+	static constexpr uint32_t kDrawsPerStep = 2048;
 	static constexpr uint32_t kStaging = 3;
 	static constexpr uint32_t kReadbackDelay = 3;
 	static constexpr float    kDepthRange = 65536.0f;
@@ -42,7 +42,8 @@ public:
 	bool CanBegin() const;
 	bool Drawing() const { return _drawing; }
 
-	void Begin(SceneTops::Cell a_cell, float a_baseZ, std::vector<CaptureMesh> a_meshes, std::vector<SceneTops::Object> a_objects);
+	// a_settled comes back with the tile: whether the cell had finished loading when its meshes were found.
+	void Begin(SceneTops::Cell a_cell, float a_baseZ, std::vector<CaptureMesh> a_meshes, std::vector<SceneTops::Object> a_objects, bool a_settled = true);
 
 	uint32_t Step(ID3D11DeviceContext* a_context);
 
@@ -57,7 +58,7 @@ private:
 	struct Staging
 	{
 		ComPtr<ID3D11Texture2D>        heights, objects;
-		bool                           taken{}, copied{};
+		bool                           taken{}, copied{}, settled{};
 		uint32_t                       copiedAt{};
 		SceneTops::Cell                cell{};
 		float                          baseZ{};

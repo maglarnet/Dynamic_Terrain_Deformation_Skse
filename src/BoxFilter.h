@@ -4,8 +4,10 @@
 // Adapted from qtuna / Iwillbewarlock, commit 426747c (GPL-3.0-only).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace BoxFilter
 {
@@ -126,6 +128,42 @@ namespace BoxFilter
 		default:
 			detail::Sliding<N>(a_src, a_dst, a_rowSums, a_radius);
 			break;
+		}
+	}
+
+	// Apply, over the texels a_known marks with a 1 alone: the mean of those in reach, 0 where there are none.
+	// Two running sums in one: how many are known above bit 32, what they add up to below.
+	template <uint32_t N>
+	void ApplyKnown(const uint8_t* a_src, const uint8_t* a_known, uint8_t* a_dst, std::vector<uint64_t>& a_rowSums, int a_radius)
+	{
+		static_assert((N & (N - 1)) == 0, "N must be a power of two for the toroidal index to be a bitmask");
+		constexpr uint32_t mask = N - 1;
+		const auto         wrapped = [](int a_at) { return static_cast<uint32_t>(a_at) & mask; };
+		const auto         texel = [&](size_t a_i) { return a_known[a_i] ? (uint64_t{ 1 } << 32) + a_src[a_i] : uint64_t{ 0 }; };
+
+		a_rowSums.resize(static_cast<size_t>(N) * N);
+		for (uint32_t y = 0; y < N; ++y) {
+			const size_t row = static_cast<size_t>(y) * N;
+			uint64_t     sum = 0;
+			for (int k = -a_radius; k <= a_radius; ++k) { sum += texel(row + wrapped(k)); }
+			for (int x = 0; x < static_cast<int>(N); ++x) {
+				a_rowSums[row + x] = sum;
+				sum += texel(row + wrapped(x + a_radius + 1)) - texel(row + wrapped(x - a_radius));
+			}
+		}
+		std::array<uint64_t, N> sums{};
+		const auto              rowOf = [&](int a_y) { return a_rowSums.data() + static_cast<size_t>(wrapped(a_y)) * N; };
+		for (int k = -a_radius; k <= a_radius; ++k) {
+			const auto* row = rowOf(k);
+			for (uint32_t x = 0; x < N; ++x) { sums[x] += row[x]; }
+		}
+		for (int y = 0; y < static_cast<int>(N); ++y) {
+			const auto *leaving = rowOf(y - a_radius), *entering = rowOf(y + a_radius + 1);
+			for (uint32_t x = 0; x < N; ++x) {
+				const auto known = static_cast<uint32_t>(sums[x] >> 32);
+				a_dst[static_cast<size_t>(y) * N + x] = known ? static_cast<uint8_t>(static_cast<uint32_t>(sums[x]) / known) : uint8_t{ 0 };
+				sums[x] += entering[x] - leaving[x];
+			}
 		}
 	}
 }
