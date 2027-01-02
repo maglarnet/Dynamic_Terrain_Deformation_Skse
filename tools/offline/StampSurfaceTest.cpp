@@ -31,6 +31,7 @@
 #include "BloodDecalFilter.h"
 #include "ObjectStampFilter.h"
 #include "RoadSnowMask.h"
+#include "SnowNear.h"
 #include "ActorStampRange.h"
 #include "ActorSnowHeightMath.h"
 #include "TerrainCulling.h"
@@ -1088,6 +1089,190 @@ static void TestActorSnowHeight()
 	std::puts("PASS snow height: surface above the root, zero without snow, below the root or not finite");
 }
 
+template <uint32_t Size>
+void CheckChangedFilter()
+{
+	std::vector<uint8_t>  source(Size * Size), partial(source.size()), full(source.size()), was;
+	std::vector<uint32_t> sums(source.size()), scratch(source.size());
+	std::mt19937          rng(20270101);
+	uint64_t              written = 0, rounds = 0;
+	for (const int radius : { 0, 1, 2, 3, 5, static_cast<int>(Size / 4) }) {
+		for (auto& value : source) { value = static_cast<uint8_t>(rng()); }
+		BoxFilter::Spans<Size> changed;
+		changed.MarkAll();
+		BoxFilter::ApplyChanged<Size>(source.data(), partial.data(), sums.data(), radius, changed);
+		for (int round = 0; round < 120; ++round) {
+			changed.Clear();
+			const auto set = [&](uint32_t x, uint32_t y) {
+				const uint32_t i = (y & (Size - 1)) * Size + (x & (Size - 1));
+				source[i] = static_cast<uint8_t>(rng());
+				changed.Mark(i);
+			};
+			const uint32_t x0 = rng() % Size, y0 = rng() % Size;
+			switch (round % 5) {
+			case 0: break;
+			case 1: set(x0, y0); break;
+			case 2: for (uint32_t i = 0; i < Size; ++i) { set(x0, i); } break;
+			case 3: for (uint32_t i = 0; i < Size; ++i) { set(i, y0); set(x0, i); } break;
+			case 4: for (uint32_t i = 0; i < 40; ++i) { set(x0 + rng() % 9, y0 + rng() % 9); } break;
+			}
+			was = partial;
+			const auto spans = BoxFilter::ApplyChanged<Size>(source.data(), partial.data(), sums.data(), radius, changed);
+			if (radius) { BoxFilter::Apply<Size>(source.data(), full.data(), scratch.data(), radius); } else { full = source; }
+			Require(partial == full, "Smoothing only what changed must give the same bytes as smoothing everything");
+			Require(spans.Any() == changed.Any(), "Nothing changed, nothing written");
+			std::vector<bool> said(source.size());
+			spans.Each([&](uint32_t row, uint32_t first, uint32_t last) {
+				for (uint32_t x = first; x <= last; ++x) { said[row * Size + x] = true; }
+				written += last - first + 1;
+			});
+			for (uint32_t i = 0; i < source.size(); ++i) { Require(said[i] || was[i] == partial[i], "Every byte that moved must be in the runs handed to the upload"); }
+			++rounds;
+		}
+	}
+	std::printf("PASS changed-only filter %ux%u: radii 0, 1, 2, 3, 5, %u; points, rows, columns, both edges and patches; exact bytes, %.0f%% of the map written on average\n",
+		Size, Size, Size / 4, 100.0 * static_cast<double>(written) / static_cast<double>(rounds * source.size()));
+}
+
+void TestSnowOnlyRefresh()
+{
+	constexpr uint32_t S = 64;
+	const auto         always = [](uint32_t) { return true; };
+	std::mt19937       rng(11);
+	std::vector<uint8_t>  snow(S * S), smooth(S * S);
+	std::vector<uint32_t> scratch(S * S);
+	std::vector<int32_t>  filledX(S * S), filledY(S * S);
+	uint32_t              left = 0, kept = 0;
+	const int32_t         baseX = -20, baseY = 1000;
+	for (int round = 0; round < 1500; ++round) {
+		const int   shelterSeam = static_cast<int>(rng() % 4), snowSeam = static_cast<int>(rng() % 4), roadSeam = static_cast<int>(rng() % 5);
+		const float margin = static_cast<float>(static_cast<int>(rng() % 13) - 6) * 0.5f;
+		const bool  roads = rng() % 4 != 0;
+		std::fill(snow.begin(), snow.end(), uint8_t{ 0 });
+		for (uint32_t patch = 0; patch < 3; ++patch) {
+			const uint32_t px = rng() % S, py = rng() % S, w = 1 + rng() % 24, h = 1 + rng() % 24;
+			for (uint32_t y = 0; y < h; ++y) {
+				for (uint32_t x = 0; x < w; ++x) { snow[((py + y) % S) * S + (px + x) % S] = 255; }
+			}
+		}
+		for (uint32_t y = 0; y < S; ++y) {
+			for (uint32_t x = 0; x < S; ++x) {
+				const auto i = ((baseY + y) & (S - 1)) * S + ((baseX + x) & (S - 1));
+				filledX[i] = baseX + static_cast<int32_t>(x);
+				filledY[i] = baseY + static_cast<int32_t>(y);
+			}
+		}
+		const int32_t reach = SnowNear::Reach(shelterSeam, snowSeam, roads, margin, roadSeam);
+		if (reach > static_cast<int32_t>(S / 4)) { continue; }
+		const int32_t cx = baseX + reach + static_cast<int32_t>(rng() % (S - 2 * reach)), cy = baseY + reach + static_cast<int32_t>(rng() % (S - 2 * reach));
+		const auto    index = (static_cast<uint32_t>(cy) & (S - 1)) * S + (static_cast<uint32_t>(cx) & (S - 1));
+		const auto    any = [&] { return SnowNear::Any<S>(snow.data(), filledX.data(), filledY.data(), cx, cy, reach); };
+		Require(!SnowNear::SkipsRefresh(true, false, any), "The first look at a cell must never be left out");
+		Require(!SnowNear::SkipsRefresh(false, true, any), "Switched off, every cell is looked at again");
+		if (!SnowNear::SkipsRefresh(true, true, any)) {
+			++kept;
+			continue;
+		}
+		++left;
+		const int32_t ox = static_cast<int32_t>(rng() % (2 * reach + 1)) - reach, oy = static_cast<int32_t>(rng() % (2 * reach + 1)) - reach;
+		const auto    beside = (static_cast<uint32_t>(cy + oy) & (S - 1)) * S + (static_cast<uint32_t>(cx + ox) & (S - 1));
+		filledX[beside] += S;
+		Require(any(), "Ground not looked at yet may hold snow");
+		filledX[beside] -= S;
+
+		if (snowSeam) { BoxFilter::Apply<S>(snow.data(), smooth.data(), scratch.data(), snowSeam); } else { smooth = snow; }
+		std::vector<uint8_t> roof(S * S), cap(S * S, uint8_t{ 255 }), road(S * S), roofSmooth(S * S), capSmooth(S * S), keep(S * S, uint8_t{ 255 });
+		roof[index] = 255;
+		cap[index] = 0;
+		road[index] = 255;
+		if (shelterSeam) {
+			BoxFilter::Apply<S>(roof.data(), roofSmooth.data(), scratch.data(), shelterSeam);
+			BoxFilter::Apply<S>(cap.data(), capSmooth.data(), scratch.data(), shelterSeam);
+		} else {
+			roofSmooth = roof;
+			capSmooth = cap;
+		}
+		if (roads) { RoadSnowMask::Keep<S>(road.data(), keep.data(), margin, roadSeam, always); }
+		for (uint32_t i = 0; i < S * S; ++i) {
+			if (roofSmooth[i] == 0 && capSmooth[i] == 255 && keep[i] == 255) { continue; }
+			for (int dy = -1; dy <= 1; ++dy) {
+				for (int dx = -1; dx <= 1; ++dx) {
+					Require(smooth[((i / S + dy) & (S - 1)) * S + ((i + dx) & (S - 1))] == 0, "A roof, floor or road left unlooked-at must not touch any snow");
+				}
+			}
+		}
+	}
+	Require(left > 150 && kept > 150, "Both kinds of cell must have come up");
+	std::printf("PASS snow-only refresh: %u cells left out touch no snow through any seam or road margin, %u kept; first looks, unread ground and the switch\n", left, kept);
+}
+
+void TestRoadModels()
+{
+	const auto before = [](std::string_view path) {
+		std::string normalized(path);
+		for (auto& c : normalized) {
+			if (c == '\\') { c = '/'; }
+			else if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; }
+		}
+		const auto slash = normalized.find_last_of('/');
+		const std::string_view file = std::string_view(normalized).substr(slash == std::string::npos ? 0 : slash + 1);
+		if (!file.ends_with(".nif") || file.find("lod") != std::string_view::npos ||
+			file.find("sign") != std::string_view::npos || file.find("marker") != std::string_view::npos) { return false; }
+		return file.starts_with("road") || file.starts_with("nr_road") ||
+			normalized.starts_with("landscape/roads/") || normalized.find("/landscape/roads/") != std::string::npos;
+	};
+	const std::array<std::string_view, 18> parts{ "landscape", "roads", "road", "NR_Road", "Lod", "SIGN", "marker", ".nif", ".NIF", "/", "\\", "Trees", "plants", "x", "chunk01", ".ni", "f", "" };
+	std::mt19937 rng(3);
+	uint32_t     roads = 0;
+	constexpr uint32_t paths = 200000;
+	for (uint32_t n = 0; n < paths; ++n) {
+		std::string path = rng() % 4 ? "" : rng() % 2 ? "Landscape\\Roads\\" : "mod/landscape/roads/";
+		for (uint32_t i = rng() % 6; i; --i) { path += parts[rng() % parts.size()]; }
+		if (rng() % 2) { path += ".Nif"; }
+		Require(RoadSnowMask::IsRoadModel(path) == before(path), "A road must be told by its path as before");
+		roads += before(path);
+	}
+	Require(roads > paths / 50, "Enough of the paths must be roads");
+	Require(RoadSnowMask::PathHas("Meshes\\LANDSCAPE/Trees\\pine01.nif", "landscape/trees/") && !RoadSnowMask::PathHas("landscape\\treeshrub\\a.nif", "landscape/trees/"), "Folders are matched whole");
+	std::printf("PASS road model names: %u random paths answered as before, %u of them roads, without copying a path\n", paths, roads);
+}
+
+void TestRoadReach()
+{
+	constexpr uint32_t S = 64;
+	constexpr int      middle = 32, half = 10;
+	const auto         always = [](uint32_t) { return true; };
+	uint32_t           checked = 0;
+	for (const float margin : { -3.0f, -2.5f, -2.0f, -1.5f, -1.0f, -0.5f, 0.0f, 0.5f, 1.0f, 2.5f, 3.0f }) {
+		for (const int seam : { 0, 1, 2, 4 }) {
+			const int reach = SnowNear::Reach(0, 0, true, margin, seam);
+			int       furthest = -1;
+			// One cell taken out of a road 21 cells wide: from its middle to its corner.
+			for (int off = 0; off <= half; ++off) {
+				for (const auto& [ox, oy] : { std::pair{ off, 0 }, std::pair{ off, off }, std::pair{ half, off } }) {
+					std::vector<uint8_t> road(S * S), with(S * S), without(S * S);
+					for (int y = -half; y <= half; ++y) {
+						for (int x = -half; x <= half; ++x) { road[(middle + y) * S + middle + x] = 255; }
+					}
+					RoadSnowMask::Keep<S>(road.data(), with.data(), margin, seam, always);
+					road[(middle + oy) * S + middle + ox] = 0;
+					RoadSnowMask::Keep<S>(road.data(), without.data(), margin, seam, always);
+					for (int y = 0; y < static_cast<int>(S); ++y) {
+						for (int x = 0; x < static_cast<int>(S); ++x) {
+							if (with[y * S + x] != without[y * S + x]) { furthest = std::max({ furthest, std::abs(x - middle - ox), std::abs(y - middle - oy) }); }
+						}
+					}
+					++checked;
+				}
+			}
+			// One of the reach is left for the filtering in the shader.
+			Require(furthest >= 0 && furthest <= reach - 1, std::format("A road cell changes the snow {} cells away with a margin of {} and a seam of {}, but only {} are looked at", furthest, margin, seam, reach - 1).c_str());
+			if (margin <= -1.0f) { Require(furthest >= static_cast<int>(-margin), "A road cut back must change as far in as it is cut"); }
+		}
+	}
+	std::printf("PASS road reach: one cell in or out of a road, %u cases with margins -3 to 3 and seams 0 to 4, changes nothing beyond what is looked at\n", checked);
+}
+
 int main(int argc, char** argv)
 {
 	try {
@@ -1114,6 +1299,10 @@ int main(int argc, char** argv)
 		std::puts("PASS shelter transitions: frame rate, pause, reversal and invalid time");
 		TestActorSnowHeight();
 		TestShelterQueue();
+		CheckChangedFilter<16>();
+		CheckChangedFilter<256>();
+		TestSnowOnlyRefresh();
+		TestRoadModels();
 		{
 			for (const int fps : { 30, 60, 144, 300 }) {
 				ShelterProbe::Clock clock;
@@ -1427,6 +1616,7 @@ int main(int argc, char** argv)
 			}
 		}
 		std::puts("PASS small arrow dents: visibility, radius, depth and repeated contact on snow and ground");
+		TestRoadReach();
 		CheckGroundFloor(field);
 		CheckMeshSurfaces(field);
 		field.Clear();

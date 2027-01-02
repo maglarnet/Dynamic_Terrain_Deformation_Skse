@@ -86,6 +86,7 @@ namespace Settings
 	inline int shelterSeamTexels{ 1 };
 
 	inline bool shelterMeshCap{ true };
+	inline bool shelterRefreshSnowOnly{ true };
 	inline bool excludeRoadSnow{ true };
 	inline float roadSnowMarginTexels{ -1.0f };
 	inline int roadSnowSeamTexels{ 1 };

@@ -54,6 +54,7 @@ namespace SceneCapture
 
 		enum class Kind : uint8_t { kOut, kSolid, kRoad };
 		std::unordered_map<RE::FormID, Kind> g_kinds;
+		std::unordered_set<RE::FormID>       g_solidStatics;
 
 		struct Counts
 		{
@@ -100,9 +101,7 @@ namespace SceneCapture
 			const auto* model = a_base.As<RE::TESModel>();
 			const char* path = model ? model->GetModel() : nullptr;
 			if (!path || !*path) { return it->second; }
-			std::string lower(path);
-			for (auto& c : lower) { c = c == '/' ? '\\' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c; }
-			if (lower.find("landscape\\trees\\") != std::string::npos || lower.find("landscape\\plants\\") != std::string::npos) { return it->second; }
+			if (RoadSnowMask::PathHas(path, "landscape/trees/") || RoadSnowMask::PathHas(path, "landscape/plants/")) { return it->second; }
 			return it->second = a_base.Is(RE::FormType::Static) && RoadSnowMask::IsRoadModel(path) ? Kind::kRoad : Kind::kSolid;
 		}
 
@@ -116,6 +115,19 @@ namespace SceneCapture
 				if (child && HasCollision(child.get(), a_depth + 1)) { return true; }
 			}
 			return false;
+		}
+
+		// Every copy of a static has the collision of its one model, so a find deep in a copy is kept.
+		// "None" is never kept: a copy still loading would leave the rest out.
+		bool Collides(RE::NiAVObject& a_object, const RE::TESBoundObject& a_base)
+		{
+			if (a_object.collisionObject) { return true; }
+			const auto form = a_base.GetFormID();
+			const bool lasting = a_base.Is(RE::FormType::Static) && form >> 24 != 0xFF;
+			if (lasting && g_solidStatics.contains(form)) { return true; }
+			const bool found = HasCollision(&a_object);
+			if (found && lasting) { g_solidStatics.insert(form); }
+			return found;
 		}
 
 		struct Owner
@@ -215,8 +227,8 @@ namespace SceneCapture
 
 		void WalkNode(RE::NiAVObject* a_object, Owner& a_owner, Search& a_search, uint32_t a_depth)
 		{
-			if (!a_object || a_depth > 64 || (a_depth && a_search.cellRoots.contains(a_object)) ||
-				a_object->GetFlags().any(RE::NiAVObject::Flag::kHidden)) { return; }
+			if (!a_object || a_depth > 64 || a_object->GetFlags().any(RE::NiAVObject::Flag::kHidden) ||
+				(a_depth && !a_owner.ref && a_search.cellRoots.contains(a_object))) { return; }
 			if (auto* user = a_object->GetUserData(); user && user != a_owner.ref) {
 				if (!Reaches(a_object->worldBound, a_search)) { return; }
 				const auto* base = user->GetBaseObject();
@@ -225,7 +237,7 @@ namespace SceneCapture
 					++a_search.counts.otherKinds;
 					return;
 				}
-				if (!HasCollision(a_object)) {
+				if (!Collides(*a_object, *base)) {
 					++a_search.counts.noCollision;
 					return;
 				}
@@ -246,7 +258,7 @@ namespace SceneCapture
 				return;
 			}
 			auto* geometry = a_owner.ref ? a_object->AsGeometry() : nullptr;
-			if (geometry && a_search.seen.insert(geometry).second) { AddMesh(*geometry, a_owner, a_search); }
+			if (geometry && Reaches(geometry->worldBound, a_search) && a_search.seen.insert(geometry).second) { AddMesh(*geometry, a_owner, a_search); }
 		}
 
 		struct Loaded
@@ -268,6 +280,7 @@ namespace SceneCapture
 		for (auto& held : g_held) { held.tile.reset(); }
 		g_changed.clear();
 		g_kinds.clear();
+		g_solidStatics.clear();
 		g_world = 0;
 	}
 

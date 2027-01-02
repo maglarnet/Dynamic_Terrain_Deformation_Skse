@@ -6,7 +6,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace RoadSnowMask
@@ -39,19 +38,34 @@ namespace RoadSnowMask
 		std::array<uint8_t, N * N> road{};
 		std::array<int32_t, N * N> x{}, y{};
 	};
+
+	// Model paths are compared in place: case and the kind of slash do not matter.
+	// What they are compared with is written in lower case with forward slashes.
+	inline constexpr char Folded(char c)
+	{
+		return c == '\\' ? '/' : c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c;
+	}
+	inline constexpr bool SameFolded(char path, char plain) { return Folded(path) == plain; }
+	inline bool PathStartsWith(std::string_view path, std::string_view plain)
+	{
+		return path.size() >= plain.size() && std::equal(path.begin(), path.begin() + plain.size(), plain.begin(), SameFolded);
+	}
+	inline bool PathEndsWith(std::string_view path, std::string_view plain)
+	{
+		return path.size() >= plain.size() && PathStartsWith(path.substr(path.size() - plain.size()), plain);
+	}
+	inline bool PathHas(std::string_view path, std::string_view plain)
+	{
+		return std::search(path.begin(), path.end(), plain.begin(), plain.end(), SameFolded) != path.end();
+	}
+
 	inline bool IsRoadModel(std::string_view path)
 	{
-		std::string normalized(path);
-		for (auto& c : normalized) {
-			if (c == '\\') { c = '/'; }
-			else if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; }
-		}
-		const auto slash = normalized.find_last_of('/');
-		const std::string_view file = std::string_view(normalized).substr(slash == std::string::npos ? 0 : slash + 1);
-		if (!file.ends_with(".nif") || file.find("lod") != std::string_view::npos ||
-			file.find("sign") != std::string_view::npos || file.find("marker") != std::string_view::npos) { return false; }
-		return file.starts_with("road") || file.starts_with("nr_road") ||
-			normalized.starts_with("landscape/roads/") || normalized.find("/landscape/roads/") != std::string::npos;
+		const auto slash = path.find_last_of("/\\");
+		const auto file = path.substr(slash == std::string_view::npos ? 0 : slash + 1);
+		if (!PathEndsWith(file, ".nif") || PathHas(file, "lod") || PathHas(file, "sign") || PathHas(file, "marker")) { return false; }
+		return PathStartsWith(file, "road") || PathStartsWith(file, "nr_road") ||
+			PathStartsWith(path, "landscape/roads/") || PathHas(path, "/landscape/roads/");
 	}
 
 	template <uint32_t N, class Valid>
