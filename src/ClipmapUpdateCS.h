@@ -17,7 +17,7 @@ namespace Clipmap
 {
 
 	template <class Params>
-	void FillStampBounds(Params& params, uint32_t count)
+	void FillStampBounds(const Params& params, uint32_t count, float (&bounds)[kMaxStamps][4])
 	{
 		for (uint32_t i = 0; i < std::min(count, kMaxStamps); ++i) {
 			const auto& stamp = params.stamps[i];
@@ -28,8 +28,8 @@ namespace Clipmap
 			const float reach = std::max(stamp[2], params.stampShape[i][2]) *
 				(1.0f + std::max(span, 0.0f) * (1.0f + std::clamp(lean, 0.0f, 1.0f)));
 			for (uint32_t axis = 0; axis < 2; ++axis) {
-				params.stampBounds[i][axis] = stamp[axis] + (std::min(0.0f, -motion[axis]) - reach);
-				params.stampBounds[i][axis + 2] = stamp[axis] + (std::max(0.0f, -motion[axis]) + reach);
+				bounds[i][axis] = stamp[axis] + (std::min(0.0f, -motion[axis]) - reach);
+				bounds[i][axis + 2] = stamp[axis] + (std::max(0.0f, -motion[axis]) + reach);
 			}
 		}
 	}
@@ -53,6 +53,7 @@ Texture2D<float> SnowMeshCapMap : register(t4);
 Texture2D<float> SurfaceBefore : register(t6);
 Texture2D<float> CoarseSurface : register(t7);
 RWTexture2D<float> Surface : register(u3);
+StructuredBuffer<float4> StampBounds : register(t8);
 
 cbuffer Params : register(b0)
 {
@@ -80,7 +81,6 @@ cbuffer Params : register(b0)
 	float4 Raise;
 
 	float4 RaiseWindow;
-	float4 StampBounds[MAX_STAMPS];
 
 	float4 StampSurface[MAX_STAMPS];
 	float4 MeshSnow;
@@ -481,7 +481,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID,
 	InterlockedMax(gBlockMax, asuint(abs(h)));
 	GroupMemoryBarrierWithGroupSync();
 
-	if (groupIndex == 0) {
+	if (groupIndex == 0 && gBlockMax != 0) {
 
 		const int2 centre = int2(gid.xy / kActivityGroups);
 		for (int dy = -1; dy <= 1; ++dy) {
