@@ -116,6 +116,13 @@ namespace
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}
+		const std::pair<std::string_view, bool> switches[]{
+			{ "ShelterInitialFlat", Settings::shelterInitialFlat },
+			{ "ShelterInstantInitialSnap", Settings::shelterInstantInitialSnap }
+		};
+		for (const auto& [key, standard] : switches) {
+			Check(Shipped(text, key) == (standard ? "1" : "0"), std::format("{}: shipped as the plugin's own default", key));
+		}
 	}
 
 	Reflection::Signature Land()

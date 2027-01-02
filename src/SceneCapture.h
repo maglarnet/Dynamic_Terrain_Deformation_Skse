@@ -33,7 +33,8 @@ namespace SceneCapture
 
 	bool Covers(int32_t a_x0, int32_t a_y0, int32_t a_x1, int32_t a_y1);
 
-	struct Place { int32_t x, y; };
+	// guessed: what the map said of the place before, if anything, came from a cell still loading.
+	struct Place { int32_t x, y; bool guessed; };
 	std::vector<Place> TakeChanged();
 
 	void Report();

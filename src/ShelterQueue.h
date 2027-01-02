@@ -85,12 +85,13 @@ namespace ShelterQueue
 			_unreadWaiting = _waiting = false;
 		}
 
-		void Reread(int32_t a_x, int32_t a_y)
+		bool Reread(int32_t a_x, int32_t a_y)
 		{
 			const auto i = Index(a_x, a_y);
-			if (_first != State::kUnread || _x[i] != a_x || _y[i] != a_y) { return; }
+			if (_first != State::kUnread || _x[i] != a_x || _y[i] != a_y) { return false; }
 			_state[i] = State::kUnread;
 			_unread = std::min(_unread, RingStart(std::max(std::abs(a_x - _centreX), std::abs(a_y - _centreY))));
+			return true;
 		}
 
 		template <class Entering>

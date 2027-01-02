@@ -26,6 +26,8 @@ namespace SnowCoverage
 
 	void Reset();
 	void ForgetWindow();
+	// A game was loaded: what is known stands, but all of it is looked at anew, from the player outwards.
+	void RecheckSoon();
 
 	float At(float a_worldX, float a_worldY);
 

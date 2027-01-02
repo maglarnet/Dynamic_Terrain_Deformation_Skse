@@ -858,7 +858,7 @@ namespace Shelter
 			g_roofDisplay[index] = 0.0f;
 			g_dirty |= g_roofVisible[index] != 0;
 			g_roofVisible[index] = 0;
-			const uint8_t cap = caps && (close || map) ? 0 : 255;
+			const uint8_t cap = ShelterTransition::InitialCap(Settings::shelterInitialFlat, caps && (close || map));
 			g_cap[index] = g_capVisible[index] = cap;
 			g_capDisplay[index] = cap;
 		})) {
@@ -923,7 +923,7 @@ namespace Shelter
 				changed = true;
 			}
 			if (!changed) { return; }
-			if (distance >= Settings::snowRaiseDistance) {
+			if (ShelterTransition::ShowsAtOnce(valued, Settings::shelterInstantInitialSnap, distance >= Settings::snowRaiseDistance)) {
 				g_dirty |= g_roofVisible[index] != sample.roof;
 				g_capDirty |= g_capVisible[index] != g_cap[index];
 				g_roofDisplay[index] = g_roofVisible[index] = g_raw[index];
@@ -1012,7 +1012,7 @@ namespace Shelter
 
 		const auto rush = g_fill == Fill::kNone ? kMoveRush : kFillRush;
 		if (map) {
-			for (const auto& place : SceneCapture::TakeChanged()) { g_window.Reread(place.x, place.y); }
+			ShelterTransition::TakeChanges(g_window, g_valued, SceneCapture::TakeChanged());
 			g_window.ReadCells(cells * kReadsPerProbe * rush, read);
 		}
 		const bool filling = map ? g_fill != Fill::kNone : g_fill == Fill::kNear;

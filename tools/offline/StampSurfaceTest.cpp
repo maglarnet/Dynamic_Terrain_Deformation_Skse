@@ -20,6 +20,8 @@
 #include "ShelterTransition.h"
 #include "ShelterFadeCells.h"
 #include "BoxFilter.h"
+#include "CoverageFill.h"
+#include "CoverageWorkQueue.h"
 #include "CoverageShelterCombine.h"
 #include <chrono>
 #include <random>
@@ -1088,6 +1090,420 @@ static void TestActorSnowHeight()
 	std::puts("PASS snow height: surface above the root, zero without snow, below the root or not finite");
 }
 
+void TestFirstSnowFill()
+{
+	constexpr uint32_t N = 256, budget = 2048, rush = 4;
+	constexpr int32_t  half = N / 2;
+	using Grid = CoverageWorkQueue::Grid<N>;
+	const auto offset = [](uint32_t at, int32_t centre) { return static_cast<int32_t>((at - static_cast<uint32_t>(centre) + half) & (N - 1)) - half; };
+	for (const auto& [cx, cy] : { std::pair{ 0, 0 }, std::pair{ -1000, 777 }, std::pair{ 129, -4097 } }) {
+		auto     work = std::make_unique<Grid>();
+		uint32_t entered = 0;
+		work->Move(cx, cy, [&](uint32_t) { ++entered; });
+		Require(entered == N * N && work->Count() == N * N, "Every slot enters once");
+		std::vector<bool> seen(N * N);
+		int32_t           last = 0, after[2]{};
+		for (uint32_t n = 0; n < N * N; ++n) {
+			const auto    i = work->Pop();
+			const int32_t away = std::max(std::abs(offset(i % N, cx)), std::abs(offset(i / N, cy)));
+			Require(!seen[i] && away >= last, "Snow is filled in from the player outwards, each cell once");
+			seen[i] = true;
+			last = away;
+			if (n + 1 == budget * rush) { after[0] = away; }
+			if (n + 1 == 2 * budget * rush) { after[1] = away; }
+		}
+		Require(after[0] >= 44 && after[1] >= 63, "The ground round the player must be known in the first two frames");
+	}
+
+	// Ground that never loads: one cell in seven, and one of them under the player.
+	auto work = std::make_unique<Grid>();
+	int32_t x = 40, y = -90;
+	work->Move(x, y, [](uint32_t) {});
+	std::vector<bool> looked(N * N);
+	uint32_t          fast = 0, slow = 0;
+	for (int frame = 0; frame < 200; ++frame) {
+		if (frame % 5 == 4) { work->Move(++x, y, [](uint32_t) {}); }
+		const uint32_t limit = work->Limit(budget, rush);
+		if (limit > budget) {
+			Require(!slow, "Once every cell has been looked at the pace must stay down");
+			++fast;
+		} else {
+			if (!slow) { Require(std::all_of(looked.begin(), looked.end(), [](bool v) { return v; }), "The pace must stay up until every cell has been looked at"); }
+			++slow;
+		}
+		for (uint32_t n = 0; n < limit; ++n) {
+			const auto i = work->Pop();
+			looked[i] = true;
+			if (i % 7 == 0) { work->Push(i); }
+		}
+	}
+	Require(fast == N * N / (budget * rush) && work->Count() > 0, "Cells that never load must not keep the fast pace on");
+	work->Reset();
+	work->Move(x, y, [](uint32_t) {});
+	Require(work->Limit(budget, rush) == budget * rush, "A load starts the fast pace again");
+	std::printf("PASS first snow fill: from the player outwards, 44 cells known in the first frame and 63 in the second; fast for %u frames, then the normal pace though %u cells never load\n", fast, N * N / 7);
+}
+
+// The mean over the known texels, added up one by one.
+template <uint32_t N>
+void CheckKnownFilter()
+{
+	std::mt19937          random(7);
+	std::vector<uint8_t>  src(N * N), known(N * N), out(N * N), whole(N * N);
+	std::vector<uint64_t> sums;
+	std::vector<uint32_t> rowSums(N * N);
+	for (const int radius : { 0, 1, 2, 3, 5 }) {
+		for (const uint32_t share : { 0u, 1u, 50u, 99u, 100u }) {
+			for (uint32_t i = 0; i < N * N; ++i) {
+				src[i] = static_cast<uint8_t>(random());
+				known[i] = random() % 100 < share;
+			}
+			BoxFilter::ApplyKnown<N>(src.data(), known.data(), out.data(), sums, radius);
+			for (uint32_t i = 0; i < N * N; ++i) {
+				uint32_t sum = 0, count = 0;
+				for (int dy = -radius; dy <= radius; ++dy) {
+					for (int dx = -radius; dx <= radius; ++dx) {
+						const uint32_t at = ((i / N + dy) & (N - 1)) * N + ((i % N + dx) & (N - 1));
+						sum += known[at] ? src[at] : 0;
+						count += known[at];
+					}
+				}
+				Require(out[i] == (count ? sum / count : 0), "The seam must be the mean of the known ground alone");
+			}
+			if (share == 100 && radius) {
+				BoxFilter::Apply<N>(src.data(), whole.data(), rowSums.data(), radius);
+				Require(out == whole, "With all ground known the seam must be the one it always was");
+			}
+		}
+	}
+}
+
+void TestSnowBurst()
+{
+	using Window = CoverageFill::Window<256>;
+	using CoverageFill::Ground;
+	constexpr uint32_t budget = 2048, rush = budget * CoverageFill::kFirstFillRush;
+	constexpr double   frame = 1.0 / 60.0;
+	const auto snow = [](uint32_t, int32_t, int32_t) { return Ground::kSnow; };
+	// A clock that only the looks move, a_cost milliseconds each.
+	const auto fillAt = [](uint32_t looks, Window& window, double now, double cost, auto&& look) {
+		double spent = 0.0;
+		return window.Fill(looks, now, [&](uint32_t i, int32_t x, int32_t y) { spent += cost; return look(i, x, y); }, [&] { return spent; });
+	};
+	const auto fill = [&](Window& window, double now, double cost, auto&& look) { return fillAt(budget, window, now, cost, look); };
+
+	auto       window = std::make_unique<Window>(64.0f);
+	const auto start = [&] { window->Forget(); window->Move(-37, 1201); };
+	start();
+	const auto fast = fill(*window, 0.0, 0.0001, snow);
+	Require(fast.first && fast.filled == Window::kTotal && window->Pending() == 0 && window->KnownReach() == 127,
+		"On a quick machine the first frame after a load must know all the snow");
+
+	// Too slow for that: the first look is over once its 12 ms are, and goes on at the old pace.
+	start();
+	constexpr double slow = 0.0007;
+	const auto       first = fill(*window, 0.0, slow, snow);
+	const int32_t    reach = window->KnownReach();
+	Require(first.looked > rush && first.looked * slow >= CoverageFill::kBurstMs && first.looked * slow <= CoverageFill::kBurstMs + CoverageFill::kLooksPerClock * slow,
+		"The first look must take its 12 ms and no more");
+	Require(reach >= 60, "Those 12 ms must reach past the near ground");
+	Require(fill(*window, frame, slow, snow).looked == rush, "The burst is spent once, then the first look keeps its usual pace");
+	// Ten times slower still, the time rules alone: no number of cells is owed first.
+	start();
+	const auto heavy = fill(*window, 0.0, 0.01, snow);
+	Require(heavy.looked >= 1200 && heavy.looked <= 1280, std::format("At 10 us a look the first frame must stop at its 12 ms ({} looks)", heavy.looked).c_str());
+	for (int i = 1; window->Pending(); ++i) { Require(fill(*window, i * frame, 0.01, snow).looked <= budget, "and no later frame may look at more than the budget"); }
+
+	// A walk never bursts; a jump to new ground does.
+	start();
+	fill(*window, 0.0, 0.0001, snow);
+	for (int i = 1; i <= 60; ++i) { window->Move(-37 + i, 1201); }
+	Require(window->Pending() == 60 * 256 && fill(*window, frame, 0.0001, snow).looked == budget, "New ground on the way is filled at the normal pace");
+	window->Move(4000, 1201);
+	const auto jump = fill(*window, 2 * frame, 0.0001, snow);
+	Require(jump.filled == Window::kTotal && window->KnownReach() == 127, "After a jump the first frame must know the snow again");
+
+	// The land comes in a second after the window does.
+	const auto loads = [&](double at, double until, int32_t within) {
+		start();
+		for (double now = 0.0; now < until; now += frame) {
+			fill(*window, now, 0.0001, [&](uint32_t, int32_t, int32_t) { return now >= at ? Ground::kSnow : Ground::kNotLoaded; });
+			if (now >= at && window->KnownReach() >= within) { return now - at; }
+		}
+		return 1e9;
+	};
+	constexpr int32_t nearCells = 45;
+	double            latest = 0.0;
+	for (const double at : { 0.02, 0.27, 1.02, 1.31 }) { latest = std::max(latest, loads(at, 3.0, nearCells)); }
+	Require(latest < 0.25, std::format("Near ground must be snow within a quarter second of loading ({:.3f} s)", latest).c_str());
+	start();
+	const auto          isNear = [](int32_t x, int32_t y) { return std::hypot(x + 37.0f, y - 1201.0f) * 64.0f < CoverageFill::kNearReach; };
+	std::vector<double> lastLook(Window::kTotal, -1.0);
+	double              soonest = 1e9, farSoonest = 1e9, hurried = 0.0;
+	for (double now = 0.0; now < 1.5; now += frame) {
+		const auto missed = fill(*window, now, 0.0001, [&](uint32_t i, int32_t x, int32_t y) {
+			auto& least = isNear(x, y) ? soonest : farSoonest;
+			if (lastLook[i] >= 0.0) { least = std::min(least, now - lastLook[i]); }
+			lastLook[i] = now;
+			return Ground::kNotLoaded;
+		});
+		if (missed.looked > budget) { hurried += missed.looked * 0.0001; }
+		Require(now < 1.0 || missed.looked <= budget, "Ground that never loads must cost no more than the budget in the end");
+	}
+	Require(hurried <= CoverageFill::kBurstMs + CoverageFill::kLooksPerClock * 0.0001, "The 12 ms are for a whole load, not for each frame of it");
+	Require(soonest >= 0.05 - 1e-9 && soonest < 0.1 && farSoonest >= 0.5 - 1e-9 && farSoonest < 0.6, "Near ground is asked after every 0.05 s, far ground every 0.5 s");
+
+	// Near ground that never loads must not keep far ground from being asked after.
+	start();
+	std::fill(lastLook.begin(), lastLook.end(), 0.0);
+	std::vector<uint32_t> looks(Window::kTotal);
+	double                nearWait = 0.0, farWait = 0.0;
+	for (double now = 0.0; now < 10.0; now += frame) {
+		fill(*window, now, 0.0001, [&](uint32_t i, int32_t x, int32_t y) {
+			auto& wait = isNear(x, y) ? nearWait : farWait;
+			wait = std::max(wait, now - lastLook[i]);
+			lastLook[i] = now;
+			++looks[i];
+			return Ground::kNotLoaded;
+		});
+	}
+	for (const double last : lastLook) { farWait = std::max(farWait, 10.0 - last); }
+	const uint32_t fewest = *std::min_element(looks.begin(), looks.end());
+	Require(fewest > 2 && farWait < 2.5 && nearWait < 0.25,
+		std::format("With no near ground ever loading, far ground must be asked after all the same (the least {} times in 10 s, {:.2f} s apart at most; near {:.2f} s)", fewest, farWait, nearWait).c_str());
+
+	// A walk at a budget the new ground alone takes whole: ground that had not loaded must be asked after all the same.
+	struct Patch
+	{
+		int32_t  y;
+		uint32_t looks{}, missing{ 64 };
+		double   known{};
+		bool     Has(int32_t a_x, int32_t a_y) const { return a_x >= 0 && a_x < 8 && a_y >= y && a_y < y + 8; }
+	};
+	constexpr uint32_t little = 32;
+	constexpr double   loaded = 5.0;
+	Patch              nearPatch{ 1201 + 20 }, farPatch{ 1201 + 100 };
+	start();
+	const auto walk = [&](double now, uint32_t looks) {
+		return fillAt(looks, *window, now, 0.0002, [&](uint32_t, int32_t x, int32_t y) {
+			for (auto* patch : { &nearPatch, &farPatch }) {
+				if (!patch->Has(x, y)) { continue; }
+				++patch->looks;
+				if (now < loaded) { return Ground::kNotLoaded; }
+				if (!--patch->missing) { patch->known = now - loaded; }
+			}
+			return Ground::kSnow;
+		});
+	};
+	while (walk(0.0, budget).first) {}
+	Require(nearPatch.looks == 64 && farPatch.looks == 64 && window->Pending() == 128, "All but the two patches is known before the walk");
+	uint32_t behind = 0;
+	for (int i = 1; i <= 600; ++i) {
+		if (i % 8 == 1) { window->Move(-37 + i / 8 + 1, 1201); }
+		const auto walked = walk(i * frame, little);
+		Require(walked.looked == little, "The walk must leave nothing of the budget over");
+		if (i * frame < loaded) { behind = std::max(behind, window->Pending() - 128); }
+	}
+	Require(nearPatch.looks > 64 && farPatch.looks > 64 && !nearPatch.missing && !farPatch.missing && nearPatch.known < 0.5 && farPatch.known < 2.0,
+		std::format("On a walk at {} looks a frame, ground that had not loaded must be asked after (near {} times, {} cells missing, known {:.2f} s after it loads; far {} times, {} missing, {:.2f} s)",
+			little, nearPatch.looks - 64, nearPatch.missing, nearPatch.known, farPatch.looks - 64, farPatch.missing, farPatch.known).c_str());
+	// The same walk with no ground loading at all.
+	start();
+	std::fill(looks.begin(), looks.end(), 0);
+	uint32_t again[2]{};
+	const auto never = [&](uint32_t i, int32_t x, int32_t y) {
+		if (looks[i]++) { ++again[isNear(x, y)]; }
+		return Ground::kNotLoaded;
+	};
+	while (fill(*window, 0.0, 0.0002, never).first) {}
+	for (int i = 1; i <= 600; ++i) {
+		if (i % 8 == 1) {
+			window->Move(-37 + i / 8 + 1, 1201);
+			for (uint32_t y = 0; y < 256; ++y) { looks[Window::kTotal / 256 * y + ((-37 + i / 8 + 1 + 127) & 255)] = 0; }
+		}
+		fillAt(little, *window, i * frame, 0.0001, never);
+	}
+	Require(again[0] > 200 && again[1] > 200, std::format("nor may all of it waiting keep any kind of ground out ({} looks at far ground, {} at near)", again[0], again[1]).c_str());
+
+	// While the window fills, ground not looked at yet must not drag down the snow beside it.
+	const auto patchy = [](uint32_t, int32_t x, int32_t y) { return (x * 7 + y * 13) % 29 > 6 ? Ground::kSnow : Ground::kBare; };
+	std::vector<uint8_t>  smooth(Window::kTotal), before;
+	std::vector<uint32_t> rowSums(Window::kTotal);
+	size_t                low = 0, steps = 0;
+	start();
+	while (window->Pending()) {
+		fill(*window, steps++ * frame, 0.01, snow);
+		window->Smooth(smooth.data(), rowSums.data(), 1);
+		for (int32_t y = 1201 - 128; y < 1201 + 128; ++y) {
+			for (int32_t x = -37 - 128; x < -37 + 128; ++x) { low += window->Filled(x, y) && smooth[CoverageWorkQueue::Grid<256>::Index(x, y)] != 255; }
+		}
+	}
+	Require(steps > 4 && low == 0, std::format("No snow may stand lower at the edge of what is known and swell up later ({} cells did)", low).c_str());
+
+	// Looked at again, known snow stands until the new answer; ground left behind gives the new ground nothing.
+	start();
+	while (window->Pending()) { fill(*window, 0.0, 0.0001, patchy); }
+	window->Smooth(smooth.data(), rowSums.data(), 1);
+	before = smooth;
+	window->Recheck();
+	window->Move(-37, 1201);
+	for (int i = 0; window->Pending(); ++i) {
+		fill(*window, i * frame, 0.01, patchy);
+		window->Smooth(smooth.data(), rowSums.data(), 1);
+		Require(smooth == before, "A second look at the same ground must not move the snow");
+	}
+	window->Move(-37 + 100, 1201);
+	window->Smooth(smooth.data(), rowSums.data(), 0);
+	for (int32_t y = 1201 - 128; y < 1201 + 128; ++y) {
+		for (int32_t x = -37 + 128; x < -37 + 228; ++x) { Require(smooth[CoverageWorkQueue::Grid<256>::Index(x, y)] == 0, "New ground must not show the snow of the ground it replaced"); }
+	}
+
+	// A frame as SnowCoverage::Update goes. Onto ground that has not loaded, the snow left behind must go from the map.
+	const auto update = [&](int32_t x, double now, double cost, auto&& look) {
+		window->Move(x, 1201);
+		if (!window->Dirty() && !window->Pending()) { return false; }
+		fill(*window, now, cost, look);
+		if (!window->Dirty()) { return false; }
+		window->Smooth(smooth.data(), rowSums.data(), 1);
+		window->Shown();
+		return true;
+	};
+	const auto shown = [&](int32_t x, int32_t y) { return smooth[CoverageWorkQueue::Grid<256>::Index(x, y)]; };
+	const auto nothing = [](uint32_t, int32_t, int32_t) { return Ground::kNotLoaded; };
+	for (const int32_t steps2 : { 1, 100 }) {
+		start();
+		Require(update(-37, 0.0, 0.0001, snow) && !update(-37, frame, 0.0001, snow), "A window all known is shown once");
+		for (int32_t i = 1; i <= 6; ++i) { Require(update(-37 + i * steps2, i * frame, 0.0001, nothing), "Ground that enters must change the map, loaded or not"); }
+		size_t stale = 0, lost = 0;
+		for (int32_t y = 1201 - 128; y < 1201 + 128; ++y) {
+			for (int32_t x = -37 + 128 + 1; x < -37 + 128 + 6 * steps2 - 1; ++x) { stale += x >= -37 + 6 * steps2 - 128 && shown(x, y) != 0; }
+			for (int32_t x = -37 + 6 * steps2 - 126; x < -37 + 127; ++x) { lost += shown(x, y) != 255; }
+		}
+		Require(stale == 0 && lost == 0, std::format("No snow of the ground left behind may be shown on new ground ({} cells), nor known snow be lost ({})", stale, lost).c_str());
+	}
+
+	// Gone elsewhere with the window half looked at: what was queued for the old place must not come before the new middle.
+	const auto firstLooks = [&](int32_t toX, int32_t toY) {
+		std::vector<std::pair<int32_t, int32_t>> order;
+		window->Move(toX, toY);
+		fill(*window, 1.0, 0.01, [&](uint32_t, int32_t x, int32_t y) { order.emplace_back(x - toX, y - toY); return Ground::kSnow; });
+		return order;
+	};
+	for (const auto& [dx, dy] : { std::pair{ 256, 0 }, { 0, -256 }, { 5000, 3000 }, { 100, 0 }, { 40, -33 } }) {
+		for (const bool loaded : { true, false }) {
+			start();
+			for (uint32_t looked = 0; looked < 8192;) { looked += fill(*window, 0.0, 0.01, [&](uint32_t, int32_t, int32_t) { return loaded ? Ground::kSnow : Ground::kNotLoaded; }).looked; }
+			const auto order = firstLooks(-37 + dx, 1201 + dy);
+			Require(!order.empty() && order.front() == std::pair{ 0, 0 } && window->KnownReach() >= 16,
+				std::format("A jump of ({}, {}) from a window half known must start at the new middle ({} cells known round it)", dx, dy, window->KnownReach()).c_str());
+		}
+	}
+	// One cell short of a leap the window goes on as on a walk; from a leap on it starts anew. All of it is known in the end.
+	for (const auto& [dx, dy] : { std::pair{ 31, 0 }, { 32, 0 }, { 33, 0 }, { -31, 0 }, { -32, 0 }, { -33, 0 }, { 0, 31 }, { 0, -32 }, { 0, 33 }, { 31, -31 }, { 31, -32 }, { -33, 31 } }) {
+		const int32_t  step = std::max(std::abs(dx), std::abs(dy));
+		const bool     leap = step >= 32;
+		const auto     what = [&](const char* must) { return std::format("A step of ({}, {}) {}", dx, dy, must); };
+		const uint32_t entered = Window::kTotal - (256 - std::abs(dx)) * (256 - std::abs(dy));
+		start();
+		fill(*window, 0.0, 0.0001, snow);
+		window->Move(-37 + dx, 1201 + dy);
+		Require(window->Dirty() && window->Pending() == (leap ? Window::kTotal : entered), what("must queue the ground that entered, or all of it after a leap").c_str());
+		window->Smooth(smooth.data(), rowSums.data(), 0);
+		size_t kept = 0;
+		for (const auto value : smooth) { kept += value == 255; }
+		Require(kept == Window::kTotal - entered, what("must keep the snow of the ground that stays, and no other").c_str());
+		const auto next = fill(*window, frame, 0.0001, snow);
+		Require(leap ? next.looked == Window::kTotal : next.looked == budget, what("must burst from a leap on and not before").c_str());
+		for (int i = 2; window->Pending(); ++i) { Require(i < 20 && fill(*window, i * frame, 0.0001, snow).looked <= budget, what("must be over soon").c_str()); }
+		Require(window->KnownReach() == 127, what("must leave no cell out").c_str());
+
+		start();
+		for (uint32_t looked = 0; looked < 8192;) { looked += fill(*window, 0.0, 0.01, snow).looked; }
+		const auto order = firstLooks(-37 + dx, 1201 + dy);
+		Require((order.front() == std::pair{ 0, 0 }) == leap && window->Filled(-37 + dx, 1201 + dy), what("from a window half known must start anew from a leap on").c_str());
+		for (int i = 1; window->Pending(); ++i) { Require(i < 60, what("must be over soon").c_str()); fill(*window, 1.0 + i * frame, 0.01, snow); }
+		Require(window->KnownReach() == 127, what("from a window half known must leave no cell out").c_str());
+	}
+	{
+		auto       queue = std::make_unique<CoverageWorkQueue::Grid<256>>();
+		const auto none = [](uint32_t) {};
+		queue->Move(0, 0, none);
+		for (int i = 0; i < 8192; ++i) { queue->Pop(); }
+		queue->Move(256, 0, none);
+		Require(queue->Count() == Window::kTotal && queue->Pop() == queue->Index(256, 0), "The queue itself starts anew at the new middle too");
+	}
+
+	// A game loaded in the same world, a few steps away: looked at anew in one burst, and no known snow goes meanwhile.
+	for (const bool whole : { true, false }) {
+		start();
+		if (whole) { update(-37, 0.0, 0.0001, snow); }
+		else { update(-37, 0.0, 0.01, snow); }
+		const int32_t known = window->KnownReach();
+		window->RecheckSoon();
+		const auto order = firstLooks(-37 + 10, 1201);
+		Require(order.size() >= 1200 && order.front() == std::pair{ 0, 0 }, "A load must start a burst at the player, however near the last place was");
+		window->Smooth(smooth.data(), rowSums.data(), 0);
+		for (int32_t y = 1201 - known; y <= 1201 + known; ++y) {
+			for (int32_t x = -37 + 10 - 128; x <= -37 + known; ++x) { Require(x < -37 - known || shown(x, y) == 255, "Snow known before the load must stand until it is looked at again"); }
+		}
+		const auto after = fill(*window, 1.0 + frame, 0.01, snow);
+		Require(after.looked == budget, "and the load must start one burst, not one a frame");
+	}
+
+	start();
+	while (window->Pending()) { fill(*window, 0.0, 0.0001, patchy); }
+	window->Move(-37 + 100, 1201);
+	const auto began = std::chrono::steady_clock::now();
+	for (int i = 0; i < 20; ++i) { window->Smooth(smooth.data(), rowSums.data(), 1); }
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count() / 20;
+	std::printf("PASS snow burst: all 65536 cells in the first frame, or 12 ms of them (%d cells out at 0.7 us each); near ground %.3f s after it loads at the latest, far ground asked after within %.2f s though near ground never loads; on a walk that takes the whole budget near ground %.2f s and far ground %.2f s after it loads, %u cells behind at most; no swelling at the edge of a fill of %zu frames; seam over part-known ground %.2f ms\n",
+		reach, latest, farWait, nearPatch.known, farPatch.known, behind, steps, ms);
+}
+
+void TestFirstAnswers()
+{
+	using namespace ShelterTransition;
+	constexpr uint8_t open = 255, floor = 40;
+	constexpr int     fps = 60, checkedAt = 30, frames = 240;
+	const auto        run = [](bool flat, bool atOnce, uint8_t answer) {
+		uint8_t              target = InitialCap(flat, true);
+		float                shown = target;
+		bool                 checked = false;
+		std::vector<uint8_t> seen;
+		for (int frame = 0; frame < frames; ++frame) {
+			if (frame == checkedAt) {
+				target = answer;
+				if (ShowsAtOnce(checked, atOnce, false)) { shown = target; }
+				checked = true;
+			}
+			Advance(shown, target, Alpha(1.0f / fps));
+			seen.push_back(static_cast<uint8_t>(shown + 0.5f));
+		}
+		return seen;
+	};
+	const auto between = [](const std::vector<uint8_t>& seen, uint8_t from, uint8_t to) {
+		return std::count_if(seen.begin(), seen.end(), [&](uint8_t value) { return value != from && value != to; });
+	};
+	const auto swell = run(true, false, open);
+	Require(swell.front() == 0 && swell.back() == open && std::is_sorted(swell.begin(), swell.end()) && between(swell, 0, open) > fps / 2,
+		"ShelterInitialFlat = 1 and ShelterInstantInitialSnap = 0 must swell as 1.4.0 did");
+	const auto still = run(false, true, open);
+	Require(std::all_of(still.begin(), still.end(), [](uint8_t value) { return value == open; }), "By default open snow must never move while it is checked");
+	const auto slow = run(false, false, open);
+	Require(slow == still, "Open snow keeps still without the snap too");
+	const auto jump = run(true, true, open);
+	Require(jump[checkedAt - 1] == 0 && jump[checkedAt] == open, "Laid flat, the first check must bring the snow back in one frame");
+	const auto indoors = run(false, true, floor);
+	Require(indoors[checkedAt - 1] == open && indoors[checkedAt] == floor && between(indoors, open, floor) == 0, "A floor must clear in the frame it is found");
+	Require(between(run(false, false, floor), open, floor) > fps / 2, "With the snap off a floor must fade in");
+
+	Require(!ShowsAtOnce(true, true, false) && !ShowsAtOnce(true, false, false), "A change to ground already checked must fade");
+	Require(ShowsAtOnce(true, false, true) && ShowsAtOnce(false, false, true), "Out of sight nothing needs to fade");
+	Require(InitialCap(true, false) == open && InitialCap(false, false) == open, "Ground no check is coming for keeps its snow");
+	std::printf("PASS first answers: open snow moves in 0 of %d frames (%d the old way), a floor clears in one, later changes fade\n",
+		frames, static_cast<int>(between(swell, 0, open)));
+}
+
 int main(int argc, char** argv)
 {
 	try {
@@ -1097,9 +1513,13 @@ int main(int argc, char** argv)
 		if (combineTiming) { return 0; }
 		const bool filterTiming = argc > 1 && std::string_view(argv[1]) == "--filter-bench";
 		CheckBoxFilter<16>(false);
+		CheckKnownFilter<16>();
 		CheckBoxFilter<128>(filterTiming);
 		CheckBoxFilter<256>(filterTiming);
 		if (filterTiming) { return 0; }
+		TestFirstSnowFill();
+		TestSnowBurst();
+		TestFirstAnswers();
 		float at30 = 255.0f, at144 = 255.0f;
 		for (int i = 0; i < 30; ++i) { ShelterTransition::Advance(at30, 0, ShelterTransition::Alpha(1.0f / 30)); }
 		for (int i = 0; i < 144; ++i) { ShelterTransition::Advance(at144, 0, ShelterTransition::Alpha(1.0f / 144)); }
