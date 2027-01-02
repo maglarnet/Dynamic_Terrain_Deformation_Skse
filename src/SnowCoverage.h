@@ -16,6 +16,7 @@ namespace SnowCoverage
 	inline constexpr float    kTexelSize = kWorldSize / static_cast<float>(kTexels);
 
 	inline constexpr uint32_t kSlot = 1;
+	inline constexpr uint32_t kHullSlot = 2;
 	inline constexpr uint32_t kSamplerSlot = 1;
 
 	bool Initialize();

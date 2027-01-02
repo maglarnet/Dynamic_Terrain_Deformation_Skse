@@ -228,7 +228,7 @@ public:
 				auto* srv = (slot + phase) % 2 ? nullptr : view.Get();
 				auto* state = (slot + phase) % 2 ? nullptr : sampler.Get();
 				context->DSSetShaderResources(slot, 1, &srv);
-				if (slot < 2) { context->HSSetShaderResources(slot, 1, &srv); }
+				context->HSSetShaderResources(slot, 1, &srv);
 				if (slot < 3) { context->DSSetSamplers(slot, 1, &state); }
 			}
 			saved.Restore(context.Get());
