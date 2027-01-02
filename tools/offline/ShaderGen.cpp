@@ -59,6 +59,14 @@ namespace
 		return s;
 	}
 
+	Reflection::Signature TexcoordFirstSignature()
+	{
+		auto s = ColourSignature();
+		std::swap(s.elements[0], s.elements[1]);
+		std::swap(s.elements[0].registerIndex, s.elements[1].registerIndex);
+		return s;
+	}
+
 	Reflection::Signature DepthPrepassSignature()
 	{
 		Reflection::Signature s{};
@@ -171,7 +179,8 @@ namespace
 
 		const std::string common = Tessellation::EmitStruct(a_signature) +
 		                           Tessellation::EmitPrologue(displace, a_mode) +
-		                           Tessellation::EmitPatchConstants(tessellate, a_mode);
+		                           Tessellation::EmitPatchConstants(tessellate, a_mode,
+		                               Tessellation::IndexOf(a_signature, "SV_POSITION", 0));
 
 		Check(common + Tessellation::EmitHull(Settings::tessellationWinding), "hs_5_0",
 			std::string(a_name) + "_hs", a_outDir);
@@ -233,6 +242,7 @@ int main(int a_argc, char** a_argv)
 
 	std::printf("\nDefault configuration (clipmap, normals, surface material)\n");
 	Generate("colour", ColourSignature(), outDir);
+	Generate("colour_texcoord_first", TexcoordFirstSignature(), outDir);
 	Generate("depth_prepass", DepthPrepassSignature(), outDir);
 	Settings::terrainBlendingCompatibility = true;
 	Generate("tb_depth_correction", DepthPrepassSignature(), outDir);
