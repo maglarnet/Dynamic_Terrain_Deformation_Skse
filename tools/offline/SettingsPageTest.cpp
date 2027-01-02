@@ -116,6 +116,8 @@ namespace
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}
+		Check(Shipped(text, "ShelterRefreshSnowOnly") == (Settings::shelterRefreshSnowOnly ? "1" : "0"),
+			"ShelterRefreshSnowOnly: shipped as the plugin's own default");
 	}
 
 	Reflection::Signature Land()

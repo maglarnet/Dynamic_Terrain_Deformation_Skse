@@ -11,6 +11,7 @@
 #include "Settings.h"
 #include "Shelter.h"
 #include "SnowCoverage.h"
+#include "SnowNear.h"
 #include "SurfaceTypes.h"
 #include "SurfaceProfiles.h"
 
@@ -384,6 +385,12 @@ namespace SnowCoverage
 		const float top = texel(x0, y0) + (texel(x1, y0) - texel(x0, y0)) * fx;
 		const float bottom = texel(x0, y1) + (texel(x1, y1) - texel(x0, y1)) * fx;
 		return top + (bottom - top) * fy;
+	}
+
+	bool MayHaveSnowNear(int32_t a_cellX, int32_t a_cellY, int32_t a_reach)
+	{
+		if (!Settings::enableSnowRaise || g_coverage.empty()) { return true; }
+		return SnowNear::Any<kTexels>(g_coverage.data(), g_filledX.data(), g_filledY.data(), a_cellX, a_cellY, a_reach);
 	}
 
 	ID3D11ShaderResourceView* View()

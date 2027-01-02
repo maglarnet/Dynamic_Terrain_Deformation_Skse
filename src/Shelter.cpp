@@ -18,6 +18,7 @@
 #include "ShelterQueue.h"
 #include "ShelterProbeCache.h"
 #include "RoadSnowMask.h"
+#include "SnowNear.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Shelter
@@ -41,14 +43,22 @@ namespace Shelter
 
 		std::vector<uint8_t> g_raw;
 
-		std::vector<uint8_t>  g_smooth;
-		std::vector<uint32_t> g_rowSums;
+		std::vector<uint8_t> g_smooth;
+
+		using Spans = BoxFilter::Spans<kTexels>;
+		struct Filter
+		{
+			std::vector<uint32_t> rowSums;
+			Spans                 changed;
+			int                   radius{ -1 };
+		};
+		Filter g_roofFilter, g_capFilter;
 
 		std::vector<uint8_t> g_cap;
 		std::vector<uint8_t> g_capSmooth;
 		RoadSnowMask::Cache<SnowCoverage::kTexels> g_roadCache;
 		static_assert(kTexels == SnowCoverage::kTexels);
-		std::vector<uint8_t> g_roadKeep;
+		std::vector<uint8_t> g_roadKeep, g_roadKeepNext;
 		bool g_roadsDirty{ true };
 		std::vector<ShelterProbe::LandCell> g_roadLand;
 		std::vector<double> g_roadRetryAt;
@@ -59,6 +69,7 @@ namespace Shelter
 		RE::NiPoint3 g_roadPreviousPosition{};
 		bool g_roadHavePosition{};
 		uint32_t g_roadsLogged{};
+		std::unordered_map<RE::FormID, bool> g_roadModels;
 		std::vector<float> g_roofDisplay, g_capDisplay;
 		std::vector<uint8_t> g_roofVisible, g_capVisible;
 		bool g_transition{ false };
@@ -68,8 +79,7 @@ namespace Shelter
 		ID3D11ShaderResourceView* g_srv{ nullptr };
 		ID3D11SamplerState*       g_sampler{ nullptr };
 		bool                      g_failed{ false };
-		bool                      g_capDirty{ false };
-		bool                      g_capUploadPending{ false };
+		Spans                     g_capUpload;
 		std::atomic<bool>          g_resetRequested{ false };
 
 		using Window = ShelterQueue::Window<kTexels>;
@@ -103,7 +113,6 @@ namespace Shelter
 
 		int32_t  g_centreCellX{ 0 };
 		int32_t  g_centreCellY{ 0 };
-		bool     g_dirty{ false };
 		bool     g_haveCentre{ false };
 		uint32_t g_revision{ 1 };
 
@@ -199,6 +208,7 @@ namespace Shelter
 			g_cap.assign(total, 255);
 			g_capSmooth.assign(total, 255);
 			g_roadKeep.assign(total, 255);
+			g_roadKeepNext.assign(total, 255);
 			g_roadsDirty = true;
 			g_roadLand.resize(total);
 			g_roadRetryAt.assign(total, 0.0);
@@ -206,7 +216,8 @@ namespace Shelter
 			g_capDisplay.assign(total, 255.0f);
 			g_roofVisible.assign(total, 0);
 			g_capVisible.assign(total, 255);
-			g_rowSums.assign(total, 0);
+			g_roofFilter.rowSums.assign(total, 0);
+			g_capFilter.rowSums.assign(total, 0);
 			g_landCache.assign(total, {});
 			g_valued.assign(total, false);
 			g_allocated = true;
@@ -273,6 +284,21 @@ namespace Shelter
 			return static_cast<uint8_t>(std::clamp(a_aboveLand / std::max(Settings::snowRaiseHeight, 1.0f), 0.0f, 1.0f) * 255.0f + 0.5f);
 		}
 
+		bool IsRoad(const RE::TESBoundObject* a_base)
+		{
+			const auto* model = a_base ? a_base->As<RE::TESObjectSTAT>() : nullptr;
+			if (!model) { return false; }
+			const auto matches = [&] {
+				const char* path = model->GetModel();
+				return path && RoadSnowMask::IsRoadModel(path);
+			};
+			const auto form = model->GetFormID();
+			if (form >> 24 == 0xFF) { return matches(); }
+			const auto [it, added] = g_roadModels.try_emplace(form, false);
+			if (added) { it->second = matches(); }
+			return it->second;
+		}
+
 		uint8_t CapFor(RE::TES* a_tes, float a_worldX, float a_worldY, float a_landZ, bool& a_road)
 		{
 			const auto  heights = HeightsNow(true);
@@ -288,14 +314,12 @@ namespace Shelter
 					object->GetCollisionLayer() == RE::COL_LAYER::kAnimStatic)) {
 				auto* ref = RE::TESHavokUtilities::FindCollidableRef(*object);
 				auto* base = ref ? ref->GetBaseObject() : nullptr;
-				auto* model = base ? base->As<RE::TESObjectSTAT>() : nullptr;
-				const char* path = model ? model->GetModel() : nullptr;
-				if (path && RoadSnowMask::IsRoadModel(path)) {
+				if (IsRoad(base)) {
 					a_road = true;
 					if (g_roadsLogged < 16) {
 						++g_roadsLogged;
 						logger::info("Road snow exclusion: ref={:08X} model={} heightAboveLand={:.2f}",
-							ref->GetFormID(), path, hit);
+							ref->GetFormID(), base->As<RE::TESObjectSTAT>()->GetModel(), hit);
 					}
 					return 255;
 				}
@@ -387,7 +411,7 @@ namespace Shelter
 		{
 			if (g_roadCache.Add(x, y, coverage)) {
 				++g_revision;
-				g_capDirty = g_roadsDirty = true;
+				g_roadsDirty = true;
 				if (Settings::logSnowCoverage) {
 					const float distance = Reach(static_cast<float>(x - g_centreCellX), static_cast<float>(y - g_centreCellY)) * kTexelSize;
 					g_changes.roads[RingOf(distance)]++;
@@ -415,16 +439,14 @@ namespace Shelter
 			if (g_roadCursor >= g_roadCandidates.size() && g_probeClock.now >= g_roadScanAt) {
 				g_roadCandidates.clear(); g_roadCursor = 0;
 				g_roadScanAt = g_probeClock.now + 0.5;
-				std::unordered_set<uint64_t> queued;
+				static std::unordered_set<uint64_t> queued;
+				queued.clear();
 				constexpr size_t limit = 8192;
 				tes->ForEachReferenceInRange(player, 6144.0f, [&](RE::TESObjectREFR* ref) {
 					if (g_roadCandidates.size() >= limit) { return RE::BSContainer::ForEachResult::kStop; }
 					if (!ref || ref->IsDisabled() || ref->IsMarkedForDeletion()) { return RE::BSContainer::ForEachResult::kContinue; }
-					auto* base = ref->GetBaseObject();
-					auto* model = base ? base->As<RE::TESObjectSTAT>() : nullptr;
-					const char* path = model ? model->GetModel() : nullptr;
 					auto* root = ref->Get3D();
-					if (!path || !root || !RoadSnowMask::IsRoadModel(path)) { return RE::BSContainer::ForEachResult::kContinue; }
+					if (!root || !IsRoad(ref->GetBaseObject())) { return RE::BSContainer::ForEachResult::kContinue; }
 					const auto& bound = root->worldBound;
 					if (!std::isfinite(bound.radius) || bound.radius <= 0 || bound.radius > 2048.0f ||
 						!std::isfinite(bound.center.x) || !std::isfinite(bound.center.y)) { return RE::BSContainer::ForEachResult::kContinue; }
@@ -482,13 +504,16 @@ namespace Shelter
 		{
 			if (!g_roadsDirty) { return; }
 			g_roadsDirty = false;
-			g_capDirty = true;
-			RoadSnowMask::Keep<kTexels>(g_roadCache.Data(), g_roadKeep.data(), Settings::roadSnowMarginTexels, Settings::roadSnowSeamTexels,
+			RoadSnowMask::Keep<kTexels>(g_roadCache.Data(), g_roadKeepNext.data(), Settings::roadSnowMarginTexels, Settings::roadSnowSeamTexels,
 				[&](uint32_t i) {
 					const uint32_t tx = i & kMask, ty = i / kTexels;
 					return g_roadCache.Contains(a_baseX + static_cast<int32_t>((tx - static_cast<uint32_t>(a_baseX)) & kMask),
 						a_baseY + static_cast<int32_t>((ty - static_cast<uint32_t>(a_baseY)) & kMask));
 				});
+			for (uint32_t i = 0; i < kTexels * kTexels; ++i) {
+				if (g_roadKeep[i] != g_roadKeepNext[i]) { g_capFilter.changed.Mark(i); }
+			}
+			g_roadKeep.swap(g_roadKeepNext);
 		}
 
 		bool ChooseSource()
@@ -530,18 +555,18 @@ namespace Shelter
 			}
 		}
 
-		void Smooth(const std::vector<uint8_t>& a_src, std::vector<uint8_t>& a_dst)
+		Spans Smooth(Filter& a_filter, const std::vector<uint8_t>& a_src, std::vector<uint8_t>& a_dst)
 		{
-			const int n = static_cast<int>(kTexels);
-			const int r = std::clamp(Settings::shelterSeamTexels, 0, n / 4);
-			if (r <= 0) {
-				a_dst = a_src;
-				return;
-			}
-
 			const auto started = Profiler::Ticks();
-			BoxFilter::Apply<kTexels>(a_src.data(), a_dst.data(), g_rowSums.data(), r);
+			const int  radius = std::clamp(Settings::shelterSeamTexels, 0, static_cast<int>(kTexels / 4));
+			if (a_filter.radius != radius) {
+				a_filter.radius = radius;
+				a_filter.changed.MarkAll();
+			}
+			const auto written = BoxFilter::ApplyChanged<kTexels>(a_src.data(), a_dst.data(), a_filter.rowSums.data(), radius, a_filter.changed);
+			a_filter.changed.Clear();
 			Profiler::AddCpuTicks(Profiler::CpuScope::kShelterFilter, Profiler::Ticks() - started);
+			return written;
 		}
 	}
 
@@ -570,9 +595,8 @@ namespace Shelter
 		desc.ArraySize = 1;
 		desc.Format = DXGI_FORMAT_R8_UNORM;
 		desc.SampleDesc.Count = 1;
-		desc.Usage = D3D11_USAGE_DYNAMIC;
+		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
 		D3D11_SUBRESOURCE_DATA initial{};
 		initial.pSysMem = g_capSmooth.data();
@@ -653,6 +677,8 @@ namespace Shelter
 		g_cap.clear();
 		g_capSmooth.clear();
 		g_roadKeep.clear();
+		g_roadKeepNext.clear();
+		g_roadModels.clear();
 		g_roadLand.clear();
 		g_roadRetryAt.clear();
 		g_roadCandidates.clear();
@@ -660,7 +686,8 @@ namespace Shelter
 		g_roadCursor = 0; g_roadScanAt = 0; g_roadHavePosition = false;
 		g_raw.clear();
 		g_smooth.clear();
-		g_rowSums.clear();
+		g_roofFilter = {};
+		g_capFilter = {};
 		g_window.Forget();
 		SceneCapture::Forget();
 		g_fill = Fill::kNone;
@@ -669,8 +696,7 @@ namespace Shelter
 		g_probeClock = {};
 		g_allocated = false;
 		g_haveCentre = false;
-		g_dirty = false;
-		g_capUploadPending = false;
+		g_capUpload.Clear();
 		++g_revision;
 	}
 
@@ -692,8 +718,8 @@ namespace Shelter
 		g_roadCandidates.clear();
 		g_roadCursor = 0; g_roadScanAt = 0; g_roadHavePosition = false;
 
-		g_dirty = true;
-		g_capDirty = true;
+		g_roofFilter.changed.MarkAll();
+		g_capFilter.changed.MarkAll();
 		g_roadsDirty = true;
 	}
 
@@ -705,6 +731,7 @@ namespace Shelter
 		g_window.Forget();
 		std::fill(g_valued.begin(), g_valued.end(), false);
 		g_roadCache.Reset();
+		g_roadModels.clear();
 		std::fill(g_roadKeep.begin(), g_roadKeep.end(), uint8_t{255});
 		g_roadsLogged = 0;
 		std::fill(g_raw.begin(), g_raw.end(), static_cast<uint8_t>(0));
@@ -718,8 +745,7 @@ namespace Shelter
 		g_fadeCells.Reset(static_cast<uint32_t>(g_raw.size()));
 		g_transition = false;
 		g_haveCentre = false;
-		g_dirty = false;
-		g_capUploadPending = true;
+		g_capUpload.MarkAll();
 		++g_revision;
 	}
 
@@ -856,14 +882,15 @@ namespace Shelter
 			g_valued[index] = false;
 			g_raw[index] = 0;
 			g_roofDisplay[index] = 0.0f;
-			g_dirty |= g_roofVisible[index] != 0;
+			if (g_roofVisible[index]) { g_roofFilter.changed.Mark(index); }
 			g_roofVisible[index] = 0;
 			const uint8_t cap = caps && (close || map) ? 0 : 255;
+			if (g_capVisible[index] != cap) { g_capFilter.changed.Mark(index); }
 			g_cap[index] = g_capVisible[index] = cap;
 			g_capDisplay[index] = cap;
+			g_roadsDirty |= g_roadCache.Data()[index] != 0;
 		})) {
 			++g_revision;
-			g_capDirty = g_roadsDirty = true;
 		}
 		if (nearEntered) {
 			g_fill = Fill::kNear;
@@ -924,8 +951,8 @@ namespace Shelter
 			}
 			if (!changed) { return; }
 			if (distance >= Settings::snowRaiseDistance) {
-				g_dirty |= g_roofVisible[index] != sample.roof;
-				g_capDirty |= g_capVisible[index] != g_cap[index];
+				if (g_roofVisible[index] != sample.roof) { g_roofFilter.changed.Mark(index); }
+				if (g_capVisible[index] != g_cap[index]) { g_capFilter.changed.Mark(index); }
 				g_roofDisplay[index] = g_roofVisible[index] = g_raw[index];
 				g_capDisplay[index] = g_capVisible[index] = g_cap[index];
 			} else {
@@ -968,6 +995,8 @@ namespace Shelter
 			}
 			return reading;
 		};
+		const int32_t snowReach = SnowNear::Reach(Settings::shelterSeamTexels, Settings::snowSeamTexels,
+			caps && Settings::excludeRoadSnow, Settings::roadSnowMarginTexels, Settings::roadSnowSeamTexels);
 		const auto probe = [&](uint32_t index, int32_t cellX, int32_t cellY, bool known) {
 			SceneCapture::Point point;
 			Sample              mapped;
@@ -977,6 +1006,9 @@ namespace Shelter
 				point = SceneCapture::At(cellX, cellY);
 				compare = point.known && readMap(index, cellX, cellY, point, mapped, mappedRoad) == Reading::kKnown;
 				if (compare && !Settings::logSnowCoverage) { return Result::kDone; }
+			}
+			if (!compare && SnowNear::SkipsRefresh(Settings::shelterRefreshSnowOnly, known, [&] { return SnowCoverage::MayHaveSnowNear(cellX, cellY, snowReach); })) {
+				return Result::kDone;
 			}
 
 			float landZ = 0.0f;
@@ -1046,8 +1078,8 @@ namespace Shelter
 				pending |= cellPending;
 				const auto roof = static_cast<uint8_t>(g_roofDisplay[i] + 0.5f);
 				const auto cap = static_cast<uint8_t>(g_capDisplay[i] + 0.5f);
-				g_dirty |= roof != g_roofVisible[i];
-				g_capDirty |= cap != g_capVisible[i];
+				if (roof != g_roofVisible[i]) { g_roofFilter.changed.Mark(i); }
+				if (cap != g_capVisible[i]) { g_capFilter.changed.Mark(i); }
 				g_roofVisible[i] = roof;
 				g_capVisible[i] = cap;
 				return cellPending;
@@ -1057,18 +1089,20 @@ namespace Shelter
 			g_transition = pending;
 		}
 
-		if (g_dirty) {
-			Smooth(g_roofVisible, g_smooth);
-			g_dirty = false;
+		if (g_roofFilter.changed.Any()) {
+			Smooth(g_roofFilter, g_roofVisible, g_smooth);
 			++g_revision;
 		}
 
 		KeepRoads(baseX, baseY);
-		if (g_capDirty && Settings::shelterMeshCap && !g_failed) {
-			Smooth(g_capVisible, g_capSmooth);
-			if (Settings::excludeRoadSnow) { RoadSnowMask::KeepOnCap<kTexels>(g_roadKeep.data(), g_capSmooth.data()); }
-			g_capDirty = false;
-			g_capUploadPending = true;
+		if (g_capFilter.changed.Any() && Settings::shelterMeshCap && !g_failed) {
+			const auto written = Smooth(g_capFilter, g_capVisible, g_capSmooth);
+			if (Settings::excludeRoadSnow) {
+				written.Each([](uint32_t row, uint32_t first, uint32_t last) {
+					for (uint32_t i = row * kTexels + first; i <= row * kTexels + last; ++i) { g_capSmooth[i] = std::min(g_capSmooth[i], g_roadKeep[i]); }
+				});
+			}
+			g_capUpload.Add(written);
 		}
 
 		reportedRays += rays;
@@ -1110,19 +1144,18 @@ namespace Shelter
 		Profiler::AddCpuTicks(Profiler::CpuScope::kSceneDraw, Profiler::Ticks() - drawStarted);
 		if (!Settings::shelterMeshCap) { return; }
 		const auto started = Profiler::Ticks();
-		if (Initialize() && g_capUploadPending) {
-			auto* context = globals::d3d::context;
-			D3D11_MAPPED_SUBRESOURCE mapped{};
-			if (context && SUCCEEDED(context->Map(g_texture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-				auto* dst = static_cast<uint8_t*>(mapped.pData);
-				for (uint32_t y = 0; y < kTexels; ++y) {
-					std::memcpy(dst + static_cast<size_t>(y) * mapped.RowPitch,
-						g_capSmooth.data() + static_cast<size_t>(y) * kTexels, kTexels);
-				}
-				context->Unmap(g_texture, 0);
-				g_capUploadPending = false;
-				Profiler::Tally(Profiler::Count::kShelterUploads);
-			}
+		if (auto* context = globals::d3d::context; Initialize() && context && g_capUpload.Any()) {
+			uint32_t left = kTexels, right = 0, top = kTexels, bottom = 0;
+			g_capUpload.Each([&](uint32_t row, uint32_t first, uint32_t last) {
+				left = std::min(left, first);
+				right = std::max(right, last);
+				top = std::min(top, row);
+				bottom = std::max(bottom, row);
+			});
+			const D3D11_BOX box{ left, top, 0, right + 1, bottom + 1, 1 };
+			context->UpdateSubresource(g_texture, 0, &box, g_capSmooth.data() + static_cast<size_t>(top) * kTexels + left, kTexels, 0);
+			g_capUpload.Clear();
+			Profiler::Tally(Profiler::Count::kShelterUploads);
 		}
 		Profiler::AddCpuTicks(Profiler::CpuScope::kShelterUpload, Profiler::Ticks() - started);
 	}
