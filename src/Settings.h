@@ -60,6 +60,9 @@ namespace Settings
 	inline float snowRaiseDistance{ 7936.0f };
 	inline float snowRaiseFadeBand{ 4000.0f };
 	inline float snowRaiseCameraClearance{ 20.0f };
+	// Anything closer is off: the shader divides by it, and is given four decimals.
+	inline constexpr float kLeastCameraClearance = 0.01f;
+	inline bool PressesSnowByCamera() { return snowRaiseCameraClearance >= kLeastCameraClearance; }
 
 	inline int snowCoverageBudget{ 2048 };
 

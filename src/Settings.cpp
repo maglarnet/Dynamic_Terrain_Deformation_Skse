@@ -13,6 +13,7 @@
 #include "SurfaceProfiles.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -49,11 +50,11 @@ namespace Settings
 		float AsFloat(const std::string& a_key, const std::string& a_value, float a_fallback)
 		{
 			try {
-				return std::stof(a_value);
+				if (const float value = std::stof(a_value); std::isfinite(value)) { return value; }
 			} catch (const std::exception&) {
-				logger::warn("{}: '{}' is not a number, using {}", a_key, a_value, a_fallback);
-				return a_fallback;
 			}
+			logger::warn("{}: '{}' is not a number, using {}", a_key, a_value, a_fallback);
+			return a_fallback;
 		}
 
 		float Clamped(const std::string& a_key, float a_value, float a_low, float a_high)
@@ -236,7 +237,8 @@ namespace Settings
 		} else if (key == "SnowRaiseFadeBand") {
 			snowRaiseFadeBand = Clamped(key, AsFloat(key, value, 4000.0f), 1.0f, 8192.0f);
 		} else if (key == "SnowRaiseCameraClearance") {
-			snowRaiseCameraClearance = Clamped(key, AsFloat(key, value, 20.0f), 1.0f, 256.0f);
+			snowRaiseCameraClearance = Clamped(key, AsFloat(key, value, 20.0f), 0.0f, 256.0f);
+			if (!PressesSnowByCamera()) { snowRaiseCameraClearance = 0.0f; }
 		} else if (key == "SnowCoverageBudget") {
 			snowCoverageBudget = static_cast<int>(
 				Clamped(key, AsFloat(key, value, 2048), 1.0f, 65536.0f));
