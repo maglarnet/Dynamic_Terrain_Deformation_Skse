@@ -682,7 +682,7 @@ namespace Hooks
 			return pass && AuthoredSnow::Matches(pass->geometry);
 		}
 
-		void RouteAuthoredSnow(RE::BSRenderPass* pass, const DrawInfo& info)
+		void RouteAuthoredSnow(RE::BSRenderPass* pass, const DrawInfo& info, const AuthoredSnow::DentBounds& bounds)
 		{
 			if (!globals::Ready() || !Settings::useClipmap || !Clipmap::Ready()) { return; }
 			auto* context = globals::d3d::context;
@@ -700,7 +700,18 @@ namespace Hooks
 			if (gs) { gs->Release(); }
 			if (!supported) { return; }
 			if (const auto* signature = SignatureFor(info)) {
-				if (Route(info.vertexDesc, *signature, Tessellation::Mode::kAuthoredSnow, {})) {
+				Tessellation::DrawMaterial material{};
+				if (bounds.valid) {
+					material.dentMin[0] = bounds.minX;
+					material.dentMin[1] = bounds.minY;
+					material.dentMin[2] = bounds.minZ;
+					material.dentMin[3] = 1.0f;
+					material.dentMax[0] = bounds.maxX;
+					material.dentMax[1] = bounds.maxY;
+					material.dentMax[2] = bounds.maxZ;
+					material.dentMax[3] = 0.0f;
+				}
+				if (Route(info.vertexDesc, *signature, Tessellation::Mode::kAuthoredSnow, material)) {
 					static bool reported{};
 					if (!reported) { reported = true; logger::info("Snow meshes: first draw routed ('{}', dents from the land's field on its own surface)", pass->geometry ? pass->geometry->name.c_str() : ""); }
 				}
@@ -728,18 +739,27 @@ namespace Hooks
 				}
 
 				const bool authoredCandidate = AuthoredSnowCandidate(a_pass);
-				if (authoredCandidate && (!globals::Ready() || !Settings::useClipmap || !Clipmap::Ready() || !AuthoredSnow::NeedsDraw(a_pass->geometry))) { return; }
 				if (meshesOnly && !authoredCandidate) { return; }
-				const bool bloodCandidate = a_pass && BloodDecals::MayContain(a_pass->geometry);
+				const bool bloodCandidate = !authoredCandidate && a_pass && BloodDecals::MayContain(a_pass->geometry);
 				if (!authoredCandidate && !Settings::enableStaticProbe && !BloodRoutingGate::Relevant(false, NearLandscape(a_pass), bloodCandidate)) { return; }
 
 				if (!DrawnFromPlayerCamera()) {
 					return;
 				}
 
+				// NeedsDraw takes the mesh lock, prunes dents and may start a GPU readback, so it runs only
+				// for player-camera draws; an authored candidate never falls through to the other routes.
+				if (authoredCandidate) {
+					AuthoredSnow::DentBounds authoredBounds{};
+					if (globals::Ready() && Settings::useClipmap && Clipmap::Ready() &&
+						AuthoredSnow::NeedsDraw(a_pass->geometry, &authoredBounds)) {
+						RouteAuthoredSnow(a_pass, Describe(a_pass), authoredBounds);
+					}
+					return;
+				}
+
 				const DrawInfo info = Describe(a_pass);
 
-				if (authoredCandidate) { RouteAuthoredSnow(a_pass, info); return; }
 				if (bloodCandidate && RouteBlood(a_pass, info)) { return; }
 
 				if (Settings::enableStaticProbe && !info.isNearLand && !info.isLodLand) {
@@ -824,9 +844,8 @@ namespace Hooks
 				}
 
 				const bool authoredCandidate = AuthoredSnowCandidate(a_pass);
-				if (authoredCandidate && (!globals::Ready() || !Settings::useClipmap || !Clipmap::Ready() || !AuthoredSnow::NeedsDraw(a_pass->geometry))) { return; }
 				if (meshesOnly && !authoredCandidate) { return; }
-				const bool bloodCandidate = a_pass && BloodDecals::MayContain(a_pass->geometry);
+				const bool bloodCandidate = !authoredCandidate && a_pass && BloodDecals::MayContain(a_pass->geometry);
 				const bool probeCandidate = Settings::enableStaticProbe && Settings::staticProbeOffset != 0.0f;
 				if (!authoredCandidate && !probeCandidate && !BloodRoutingGate::Relevant(false, NearLandscape(a_pass), bloodCandidate)) { return; }
 				const DrawInfo info = Describe(a_pass);
@@ -844,7 +863,16 @@ namespace Hooks
 					}
 					return;
 				}
-				if (authoredCandidate) { RouteAuthoredSnow(a_pass, info); return; }
+				// Shadow-cascade and other non-camera depth draws were turned away above, before the
+				// mesh lock, dent pruning and readbacks inside NeedsDraw.
+				if (authoredCandidate) {
+					AuthoredSnow::DentBounds authoredBounds{};
+					if (globals::Ready() && Settings::useClipmap && Clipmap::Ready() &&
+						AuthoredSnow::NeedsDraw(a_pass->geometry, &authoredBounds)) {
+						RouteAuthoredSnow(a_pass, info, authoredBounds);
+					}
+					return;
+				}
 				if (bloodCandidate && RouteBlood(a_pass, info)) { return; }
 
 				if (Settings::enableStaticProbe && Settings::staticProbeOffset != 0.0f &&

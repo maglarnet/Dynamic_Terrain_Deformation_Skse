@@ -23,6 +23,7 @@ namespace AuthoredSnow {
     namespace {
         using Clock = std::chrono::steady_clock;
         constexpr size_t kMaxMeshes = 256, kMaxTriangles = 400000;
+        constexpr float kMaxAutoMeshRadius = 4096.0f, kMaxAutoMeshSpan = 6144.0f;
         struct Mesh {
             uint64_t id{};
             const void* renderer{};
@@ -34,6 +35,11 @@ namespace AuthoredSnow {
             std::vector<AuthoredSnowMath::Triangle> faces;
             AuthoredSnowMath::FaceGrid grid;
             float minX{}, minY{}, minZ{}, maxX{}, maxY{}, maxZ{};
+            struct Dent {
+                float minX{}, minY{}, minZ{}, maxX{}, maxY{}, maxZ{};
+                Clock::time_point until{};
+            };
+            std::vector<Dent> dents;
             Clock::time_point pressedUntil{};
             Clock::time_point capturedAt{};
             Clock::time_point lastMoveAt{};
@@ -64,6 +70,21 @@ namespace AuthoredSnow {
         uint32_t g_readbacks{};
         RE::NiPoint3 g_anchor{};
         std::unordered_map<const void*, Clock::time_point> g_retry;
+        constexpr size_t kMaxRetries = 512;
+        // Meshes refused for a reason that stays true while the shape stays the same (oversized span, bad
+        // layout, bad indices). Without this, an auto mesh that only fails after decode repeats its blocking
+        // GPU readback every time g_retry expires. Transient refusals (budgets, limits, readback failure)
+        // are never stored here.
+        struct RejectedEntry {
+            const void* renderer{};
+            RE::NiTransform transform{};
+            RE::NiBound bound{};
+            uint32_t vertices{}, triangles{};
+            bool explicitMesh{};
+        };
+        constexpr size_t kMaxRejected = 1024;
+        constexpr float kRejectedBoundTolerance = 0.05f;
+        std::unordered_map<const void*, RejectedEntry> g_rejected;
         std::atomic<uint32_t> g_textureGeneration{1};
         uint32_t g_skipsLogged{};
         std::unordered_set<std::string> g_loggedTextures;
@@ -94,11 +115,71 @@ namespace AuthoredSnow {
             return m.maxX < cx - half || m.minX > cx + half || m.maxY < cy - half || m.minY > cy + half;
         }
 
+        bool PruneDents(Mesh& m, Clock::time_point now, bool hasWindow, float cx, float cy, float half,
+                        DentBounds* outBounds = nullptr) {
+            std::erase_if(m.dents, [&](const Mesh::Dent& d) {
+                return now >= d.until || (hasWindow && (d.maxX < cx - half || d.minX > cx + half ||
+                                                        d.maxY < cy - half || d.minY > cy + half));
+            });
+            if (m.dents.empty()) {
+                m.pressedUntil = {};
+                if (outBounds) *outBounds = {};
+                return false;
+            }
+            Clock::time_point latest{};
+            DentBounds bounds{};
+            bounds.minX = bounds.minY = bounds.minZ = std::numeric_limits<float>::infinity();
+            bounds.maxX = bounds.maxY = bounds.maxZ = -std::numeric_limits<float>::infinity();
+            for (const auto& d : m.dents) {
+                if (d.until > latest) latest = d.until;
+                bounds.minX = std::min(bounds.minX, d.minX);
+                bounds.minY = std::min(bounds.minY, d.minY);
+                bounds.minZ = std::min(bounds.minZ, d.minZ);
+                bounds.maxX = std::max(bounds.maxX, d.maxX);
+                bounds.maxY = std::max(bounds.maxY, d.maxY);
+                bounds.maxZ = std::max(bounds.maxZ, d.maxZ);
+            }
+            bounds.valid = true;
+            m.pressedUntil = latest;
+            if (outBounds) *outBounds = bounds;
+            return true;
+        }
+
         void Skip(RE::BSGeometry* geometry, const char* reason) {
             ++g_reportRefused;
             if (g_skipsLogged >= 12) return;
             ++g_skipsLogged;
             logger::info("Snow mesh '{}' not captured: {}", geometry ? geometry->name.c_str() : "", reason);
+        }
+
+        bool SameBound(const RE::NiBound& a, const RE::NiBound& b) {
+            return std::abs(a.center.x - b.center.x) <= kRejectedBoundTolerance &&
+                   std::abs(a.center.y - b.center.y) <= kRejectedBoundTolerance &&
+                   std::abs(a.center.z - b.center.z) <= kRejectedBoundTolerance &&
+                   std::abs(a.radius - b.radius) <= kRejectedBoundTolerance;
+        }
+
+        // True when this exact shape was refused before for a lasting reason. A stale entry (other renderer
+        // data, counts, bound or explicit state at the same address) is dropped so the mesh is tried again.
+        bool KnownRejected(RE::BSGeometry* geometry, const void* renderer, uint32_t vertices, uint32_t triangles,
+                           bool explicitMesh) {
+            const auto found = g_rejected.find(geometry);
+            if (found == g_rejected.end()) return false;
+            const auto& r = found->second;
+            if (r.renderer == renderer && r.vertices == vertices && r.triangles == triangles &&
+                r.explicitMesh == explicitMesh && SameBound(r.bound, geometry->worldBound) &&
+                SamePlace(r.transform, geometry->world))
+                return true;
+            g_rejected.erase(found);
+            return false;
+        }
+
+        void Reject(RE::BSGeometry* geometry, const void* renderer, uint32_t vertices, uint32_t triangles,
+                    bool explicitMesh, const char* reason) {
+            Skip(geometry, reason);
+            if (g_rejected.size() >= kMaxRejected && !g_rejected.contains(geometry)) g_rejected.clear();
+            g_rejected.insert_or_assign(
+                geometry, RejectedEntry{renderer, geometry->world, geometry->worldBound, vertices, triangles, explicitMesh});
         }
 
         void Report(Clock::time_point now) {
@@ -202,6 +283,12 @@ namespace AuthoredSnow {
             if (!std::isfinite(geometry->worldBound.radius) || geometry->worldBound.radius <= 0 ||
                 !std::isfinite(geometry->world.scale) || geometry->world.scale <= 0)
                 return nullptr;
+            const bool explicitMesh = TerrainActivity::MeshesOnly() ||
+                AuthoredSnowMath::Matches(std::string_view(geometry->name));
+            if (!explicitMesh && geometry->worldBound.radius > kMaxAutoMeshRadius) {
+                Skip(geometry, "oversized LOD/world mesh");
+                return nullptr;
+            }
             if (!tri || !data || runtime.skinInstance ||
                 geometry->GetType().any(RE::BSGeometry::Type::kDynamicTriShape)) {
                 Skip(geometry, !tri ? "not a BSTriShape" : !data ? "no renderer data" :
@@ -211,6 +298,7 @@ namespace AuthoredSnow {
             const auto& counts = tri->GetTrishapeRuntimeData();
             const auto now = Clock::now();
             Clock::time_point pressedUntil{}, lastMoveAt{};
+            std::vector<Mesh::Dent> savedDents;
             uint32_t smallMoves{};
             auto existing = g_meshes.find(geometry);
             if (existing != g_meshes.end()) {
@@ -261,6 +349,7 @@ namespace AuthoredSnow {
                         m.transform = geometry->world;
                         m.faces = {};
                         m.grid = {};
+                        m.dents.clear();
                         m.pressedUntil = {};
                         if (g_movingLogged < 12) {
                             ++g_movingLogged;
@@ -279,12 +368,16 @@ namespace AuthoredSnow {
                                      nudge ? std::format("moved {:.2f} units", moved) :
                                              std::format("replaced, {:.0f} units away", moved));
                     }
-                    if (sameShape) pressedUntil = m.pressedUntil;
+                    if (sameShape) {
+                        pressedUntil = m.pressedUntil;
+                        savedDents = std::move(m.dents);
+                    }
                     g_meshes.erase(existing);
                 }
             }
+            if (KnownRejected(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh)) return nullptr;
             if (counts.vertexCount < 3 || counts.triangleCount == 0 || counts.triangleCount > 32768) {
-                Skip(geometry, "triangle count out of range");
+                Reject(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh, "triangle count out of range");
                 return nullptr;
             }
             if (g_frameTriangles > 0 && g_frameTriangles + counts.triangleCount > kFrameTriangleBudget) return nullptr;
@@ -300,7 +393,7 @@ namespace AuthoredSnow {
             }
             const uint32_t stride = data->vertexDesc.GetSize();
             if (stride < 8 || stride > 128 || !data->vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX)) {
-                Skip(geometry, "unreadable vertex layout");
+                Reject(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh, "unreadable vertex layout");
                 return nullptr;
             }
             const auto* vertices = data->rawVertexData;
@@ -356,7 +449,7 @@ namespace AuthoredSnow {
             };
             const float halfScore = decode(false, half), fullScore = decode(true, full);
             if (!std::isfinite(halfScore) && !std::isfinite(fullScore)) {
-                Skip(geometry, "positions did not decode");
+                Reject(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh, "positions did not decode");
                 return nullptr;
             }
             const auto& positions = fullScore <= halfScore ? full : half;
@@ -369,6 +462,7 @@ namespace AuthoredSnow {
             m.triangles = counts.triangleCount;
             m.owner = owner;
             m.seen = now;
+            m.dents = std::move(savedDents);
             m.pressedUntil = pressedUntil;
             m.capturedAt = now;
             m.lastMoveAt = lastMoveAt;
@@ -387,7 +481,7 @@ namespace AuthoredSnow {
             for (uint32_t i = 0; i < counts.triangleCount; ++i) {
                 const auto a = indices[i * 3], b = indices[i * 3 + 1], c = indices[i * 3 + 2];
                 if (a >= counts.vertexCount || b >= counts.vertexCount || c >= counts.vertexCount) {
-                    Skip(geometry, "index out of range");
+                    Reject(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh, "index out of range");
                     return nullptr;
                 }
                 const auto face = AuthoredSnowMath::Triangle{world(a), world(b), world(c)};
@@ -400,6 +494,10 @@ namespace AuthoredSnow {
                     m.maxZ = std::max(m.maxZ, p.z);
                 }
                 m.faces.push_back(face);
+            }
+            if (!explicitMesh && std::max(m.maxX - m.minX, m.maxY - m.minY) > kMaxAutoMeshSpan) {
+                Reject(geometry, data, counts.vertexCount, counts.triangleCount, explicitMesh, "oversized LOD/world mesh span");
+                return nullptr;
             }
             m.grid.Build(m.faces, m.minX, m.minY, m.maxX, m.maxY);
             ++g_reportCaptured;
@@ -451,12 +549,20 @@ namespace AuthoredSnow {
         if (globals::game::player) g_anchor = globals::game::player->GetPosition();
         const auto now = Clock::now();
         Report(now);
-        if (float cx{}, cy{}, half{}; Clipmap::GetWindow(cx, cy, half))
-            for (auto& [key, m] : g_meshes)
-                if (now < m.pressedUntil && Outside(m, cx, cy, half)) {
+        if (float cx{}, cy{}, half{}; Clipmap::GetWindow(cx, cy, half)) {
+            for (auto& [key, m] : g_meshes) {
+                const bool wasPressed = now < m.pressedUntil;
+                if (wasPressed && (Outside(m, cx, cy, half) || !PruneDents(m, now, true, cx, cy, half))) {
+                    m.dents.clear();
                     m.pressedUntil = {};
                     ++g_reportLeft;
                 }
+            }
+        } else {
+            for (auto& [key, m] : g_meshes) {
+                if (now < m.pressedUntil) PruneDents(m, now, false, 0.0f, 0.0f, 0.0f);
+            }
+        }
         g_scanCountdown -= std::clamp(dt, 0.0f, 0.25f);
         if (g_scanCountdown > 0) return;
         g_scanCountdown = 0.5f;
@@ -632,16 +738,54 @@ namespace AuthoredSnow {
             seconds = 1.0f;
         else if (stamp.decay < 0.9999f)
             seconds = std::clamp(std::log(0.02f / strength) / std::log(stamp.decay), 1.0f, 3600.0f);
-        const auto until = Clock::now() + std::chrono::milliseconds(int64_t((seconds + 2.0f) * 1000.0f));
-        const float reach = std::max(stamp.radius, stamp.halfWidth) * 3.0f + std::abs(stamp.motionX) +
-                            std::abs(stamp.motionY) + 8.0f;
-        const float band = Settings::meshSnowHeightBand;
+        const auto now = Clock::now();
+        const auto until = now + std::chrono::milliseconds(int64_t((seconds + 2.0f) * 1000.0f));
+        const float rimSpan = stamp.snow && Settings::snowStampRimSpan >= 0.0f ? Settings::snowStampRimSpan : Settings::stampRimSpan;
+        const float rimLean = std::clamp(stamp.snow && Settings::snowStampRimLean >= 0.0f ? Settings::snowStampRimLean : Settings::stampRimLean, 0.0f, 1.0f);
+        const float baseReach = std::max(stamp.radius, stamp.halfWidth) * (1.0f + std::max(rimSpan, 0.0f) * (1.0f + rimLean));
+        const float reach = baseReach + 24.0f;
+        const float sx0 = stamp.x + std::min(0.0f, -stamp.motionX) - reach;
+        const float sx1 = stamp.x + std::max(0.0f, -stamp.motionX) + reach;
+        const float sy0 = stamp.y + std::min(0.0f, -stamp.motionY) - reach;
+        const float sy1 = stamp.y + std::max(0.0f, -stamp.motionY) + reach;
+        const float slopePad = (std::abs(stamp.slopeX) + std::abs(stamp.slopeY)) *
+                               (reach + std::max(std::abs(stamp.motionX), std::abs(stamp.motionY)));
+        const float band = Settings::meshSnowHeightBand + slopePad + 4.0f;
+        const float sz0 = stamp.z - band;
+        const float sz1 = stamp.z + band;
         Timed timed;
         std::lock_guard guard(g_lock);
         for (auto& [key, m] : g_meshes) {
-            if (m.moving || stamp.x < m.minX - reach || stamp.x > m.maxX + reach || stamp.y < m.minY - reach ||
-                stamp.y > m.maxY + reach || stamp.z < m.minZ - band || stamp.z > m.maxZ + band)
+            if (m.moving || sx1 < m.minX || sx0 > m.maxX || sy1 < m.minY || sy0 > m.maxY ||
+                sz1 < m.minZ || sz0 > m.maxZ)
                 continue;
+            const bool touches = m.grid.AnyInBox(sx0, sy0, sx1, sy1, [&](uint32_t index) {
+                return AuthoredSnowMath::TriangleIntersectsBox(m.faces[index], sx0, sy0, sz0, sx1, sy1, sz1);
+            });
+            if (!touches) continue;
+            std::erase_if(m.dents, [&](const Mesh::Dent& d) { return now >= d.until; });
+            const Mesh::Dent dent{
+                std::max(sx0, m.minX - 2.0f), std::max(sy0, m.minY - 2.0f), std::max(sz0, m.minZ - 2.0f),
+                std::min(sx1, m.maxX + 2.0f), std::min(sy1, m.maxY + 2.0f), std::min(sz1, m.maxZ + 2.0f),
+                until};
+            bool merged = false;
+            if (!m.dents.empty()) {
+                auto& back = m.dents.back();
+                const bool nearLast = !(dent.maxX + 64.0f < back.minX || dent.minX - 64.0f > back.maxX ||
+                                        dent.maxY + 64.0f < back.minY || dent.minY - 64.0f > back.maxY ||
+                                        dent.maxZ + 64.0f < back.minZ || dent.minZ - 64.0f > back.maxZ);
+                if (nearLast || m.dents.size() >= 64) {
+                    back.minX = std::min(back.minX, dent.minX);
+                    back.minY = std::min(back.minY, dent.minY);
+                    back.minZ = std::min(back.minZ, dent.minZ);
+                    back.maxX = std::max(back.maxX, dent.maxX);
+                    back.maxY = std::max(back.maxY, dent.maxY);
+                    back.maxZ = std::max(back.maxZ, dent.maxZ);
+                    back.until = std::max(back.until, dent.until);
+                    merged = true;
+                }
+            }
+            if (!merged) m.dents.push_back(dent);
             m.pressedUntil = std::max(m.pressedUntil, until);
         }
     }
@@ -652,20 +796,31 @@ namespace AuthoredSnow {
         g_frameTriangles = 0;
     }
 
-    bool NeedsDraw(RE::BSGeometry* geometry) {
+    bool NeedsDraw(RE::BSGeometry* geometry, DentBounds* outBounds) {
+        if (outBounds) *outBounds = {};
         if (!Clipmap::MeshFieldReady()) return false;
         Timed timed;
         std::lock_guard guard(g_lock);
         auto it = g_meshes.find(geometry);
         if (it == g_meshes.end()) {
             const auto& b = geometry->worldBound;
+            const bool explicitMesh = TerrainActivity::MeshesOnly() ||
+                AuthoredSnowMath::Matches(std::string_view(geometry->name));
+            if (!explicitMesh && b.radius > kMaxAutoMeshRadius) return false;
             if (std::abs(g_anchor.x - b.center.x) > b.radius + 128 ||
                 std::abs(g_anchor.y - b.center.y) > b.radius + 128 ||
                 std::abs(g_anchor.z - b.center.z) > b.radius + 128)
                 return false;
+            if (auto* tri = geometry->AsTriShape()) {
+                const auto& counts = tri->GetTrishapeRuntimeData();
+                if (KnownRejected(geometry, geometry->GetGeometryRuntimeData().rendererData, counts.vertexCount,
+                                  counts.triangleCount, explicitMesh))
+                    return false;
+            }
+            if (g_meshes.size() >= kMaxMeshes) return false;
             const auto now = Clock::now();
             if (auto retry = g_retry.find(geometry); retry != g_retry.end() && now < retry->second) return false;
-            if (g_retry.size() >= 128) g_retry.clear();
+            if (g_retry.size() >= kMaxRetries) g_retry.clear();
             g_retry[geometry] = now + std::chrono::seconds(1);
             Capture(geometry, true);
             return false;
@@ -683,8 +838,13 @@ namespace AuthoredSnow {
         }
         if (now >= m.pressedUntil) return false;
         float cx{}, cy{}, half{};
-        if (Clipmap::GetWindow(cx, cy, half) && Outside(m, cx, cy, half)) {
+        const bool hasWindow = Clipmap::GetWindow(cx, cy, half);
+        if (hasWindow && Outside(m, cx, cy, half)) {
+            m.dents.clear();
             m.pressedUntil = {};
+            return false;
+        }
+        if (!PruneDents(m, now, hasWindow, cx, cy, half, outBounds)) {
             return false;
         }
         ++g_reportRouted;
@@ -705,6 +865,7 @@ namespace AuthoredSnow {
         g_candidateSeen.clear();
         g_candidatesLogged = 0;
         g_retry.clear();
+        g_rejected.clear();
         g_scanCountdown = 0;
         g_skipsLogged = 0;
         g_movingLogged = g_againLogged = g_settledLogged = g_slowLogged = 0;

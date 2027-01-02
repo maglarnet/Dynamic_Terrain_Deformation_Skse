@@ -1227,6 +1227,7 @@ namespace Clipmap
 			window.raise[0] = Weather::RaiseScale();
 			window.raise[1] = Shelter::CapFadeStart();
 			window.raise[2] = Shelter::CapFadeEnd();
+			window.raise[3] = (levels > 1 && g_srv[1] && g_activitySRV[1]) ? 1.0f : 0.0f;
 
 			{
 				const bool floored = Settings::snowGroundFloor && Settings::enableSnowRaise &&
