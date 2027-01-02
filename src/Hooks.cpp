@@ -22,6 +22,7 @@
 #include "ShaderRegistry.h"
 #include "ShaderReflection.h"
 #include "Shelter.h"
+#include "SnowBounds.h"
 #include "SnowCoverage.h"
 #include "SnowSparkle.h"
 #include "TerrainActivity.h"
@@ -762,6 +763,7 @@ namespace Hooks
 				if (!info.isNearLand) {
 					return;
 				}
+				SnowBounds::NoteLand(a_pass->geometry);
 
 				if (DrawnIntoTextureTile()) {
 					Profiler::Tally(Profiler::Count::kLandscapeTiles);
@@ -863,6 +865,7 @@ namespace Hooks
 				if (!info.isNearLand) {
 					return;
 				}
+				SnowBounds::NoteLand(a_pass->geometry);
 
 				Profiler::Tally(Profiler::Count::kDepthSeen);
 
@@ -993,11 +996,12 @@ namespace Hooks
 				static bool city = false;
 				static bool wasEligible = false;
 				const auto worldID = world ? world->GetFormID() : 0;
-				if (worldID != lastWorld) { city = TerrainActivity::IsCityWorld(world); lastWorld = worldID; }
+				if (worldID != lastWorld) { city = TerrainActivity::IsCityWorld(world); lastWorld = worldID; SnowBounds::Release(); }
 				const bool meshesOnly = city && TerrainActivity::MeshesOnly();
 				if (!Settings::enableTessellation || !player ||
 					!player->Is3DLoaded() || !cell || cell->IsInteriorCell() || !world || (city && !meshesOnly)) {
 					ActorSnowHeight::Clear();
+					SnowBounds::Release();
 					if (wasEligible) { Clipmap::InvalidateGather(); }
 					wasEligible = false;
 					return;
@@ -1017,6 +1021,7 @@ namespace Hooks
 						Clipmap::GatherFrame(step);
 					}
 				}
+				SnowBounds::Update(!meshesOnly);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
