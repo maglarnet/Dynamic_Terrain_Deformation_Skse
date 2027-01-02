@@ -25,6 +25,7 @@ namespace Clipmap
 }
 namespace SnowCoverage
 {
+	bool Ready() { return false; }
 	void BindDomain(ID3D11DeviceContext*) {}
 	void UnbindDomain(ID3D11DeviceContext*) {}
 }
@@ -43,10 +44,22 @@ namespace Profiler
 }
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <thread>
 #include <wrl/client.h>
+
+// The plugin's own reader of the INI.
+namespace Surfaces
+{
+	std::filesystem::file_time_type ProfilesWriteTime() { return {}; }
+}
+namespace LogFile
+{
+	void Write(bool) {}
+}
+#include "Settings.cpp"
 
 namespace
 {
@@ -116,6 +129,24 @@ namespace
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}
+	}
+
+	void Read()
+	{
+		const float clearance = Settings::snowRaiseCameraClearance;
+		const auto  read = [](const char* a_value) {
+			Settings::Change("SnowRaiseCameraClearance", a_value);
+			return Settings::snowRaiseCameraClearance;
+		};
+		Check(read("20.0") == 20.0f && Settings::PressesSnowByCamera() && read("0.01") == 0.01f && Settings::PressesSnowByCamera(),
+			"SnowRaiseCameraClearance: read as written, down to 0.01");
+		for (const char* value : { "0", "0.00001", "0.004", "0.0099", "-3" }) {
+			Check(read(value) == 0.0f && !Settings::PressesSnowByCamera(), std::format("SnowRaiseCameraClearance = {}: off", value));
+		}
+		for (const char* value : { "nan", "inf", "-inf", "1e99", "snow" }) {
+			Check(read(value) == 20.0f, std::format("SnowRaiseCameraClearance = {}: no number, so 20", value));
+		}
+		Settings::snowRaiseCameraClearance = clearance;
 	}
 
 	Reflection::Signature Land()
@@ -229,6 +260,7 @@ int main(int a_argc, char** a_argv)
 {
 	Ini();
 	Defaults(a_argc > 1 ? a_argv[1] : SHIPPED_INI);
+	Read();
 	Shaders();
 	std::printf("%s\n", g_failures ? "SETTINGS PAGE: FAILED" : "SETTINGS PAGE: ALL PASS");
 	return g_failures ? 1 : 0;

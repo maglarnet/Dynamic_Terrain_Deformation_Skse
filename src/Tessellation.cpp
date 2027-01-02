@@ -31,6 +31,9 @@ namespace Tessellation
 {
 	namespace
 	{
+		// How much wider than the clearance the snow is pressed down. The near plane reaches 15 units ahead but, in a
+		// 90 degree view, 23 at its corners.
+		constexpr float kCameraRimScale = 1.4f;
 
 		std::string EmitStruct(const Reflection::Signature& a_signature)
 		{
@@ -193,11 +196,15 @@ namespace Tessellation
 							0.0f),
 						static_cast<float>(SnowCoverage::kTexels));
 
-					out += std::format(
-						"static const float kCameraClearance  = {:.4f}f;\n"
-						"static const float kCameraDuckInner  = 32.0f;\n"
-						"static const float kCameraDuckOuter  = 64.0f;\n\n",
-						Settings::snowRaiseCameraClearance);
+					if (Settings::PressesSnowByCamera()) {
+						out += std::format(
+							"static const float kCameraClearance  = {:.4f}f;\n"
+							"static const float kCameraRim        = {:.4f}f;\n"
+							"static const float kCameraDuckInner  = 32.0f;\n"
+							"static const float kCameraDuckOuter  = 64.0f;\n\n",
+							Settings::snowRaiseCameraClearance,
+							Settings::snowRaiseCameraClearance * kCameraRimScale);
+					}
 
 					if (Settings::shelterMeshCap) {
 						out += std::format(
@@ -259,14 +266,18 @@ namespace Tessellation
 							"\tlift = min(lift, cap * kRaiseHeight);\n\n";
 					}
 
-					// The camera collides with the ground under the raise; sink the raise
-					// around it so the near plane never cuts into snow. Eye is at the origin.
+					// The camera collides with the ground under the raise, so the eye can come down to the snow or
+					// into it. Only snow in the way of the near plane sinks: flat below the eye at the clearance, rising
+					// outwards under a sphere wide enough for the corners of the view. Eye is at the origin.
+					out += "\tfloat raised = lift * fade;\n";
+					if (Settings::PressesSnowByCamera()) {
+						out +=
+							"\tconst float away2 = dot(worldPosition.xy, worldPosition.xy);\n"
+							"\tconst float bowl = max(away2 / (2.0f * kCameraRim) - kCameraRim, -kCameraClearance);\n"
+							"\tconst float duck = 1.0f - smoothstep(kCameraDuckInner, kCameraDuckOuter, sqrt(away2));\n"
+							"\traised = lerp(raised, min(raised, max(bowl - worldPosition.z, 0.0f)), duck);\n";
+					}
 					out +=
-						"\tfloat raised = lift * fade;\n"
-						"\tconst float duck = 1.0f - smoothstep(kCameraDuckInner, kCameraDuckOuter,\n"
-						"\t\tlength(worldPosition.xy));\n"
-						"\traised = lerp(raised,\n"
-						"\t\tmin(raised, max(-kCameraClearance - worldPosition.z, 0.0f)), duck);\n"
 						"\treturn raised;\n"
 						"}\n\n";
 				}
