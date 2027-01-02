@@ -346,7 +346,7 @@ namespace Shelter
 		struct Sample
 		{
 			uint8_t roof{}, cap{ 255 };
-			bool road{}, blocked{};
+			bool road{}, blocked{}, centreBlocked{};
 			const RE::hkpCollidable *roofObject{}, *capObject{};
 		};
 
@@ -376,8 +376,11 @@ namespace Shelter
 						(static_cast<float>(a_cellY) + oy) * kTexelSize, a_landZ };
 					float landZ = a_landZ;
 					if (!a_tes->GetLandHeight(at, landZ)) { landZ = a_landZ; }
-					const auto beside = SampleAt(a_tes, at.x, at.y, landZ, a_caps, a_rays);
-					if (!beside.blocked) { return beside; }
+					auto beside = SampleAt(a_tes, at.x, at.y, landZ, a_caps, a_rays);
+					if (!beside.blocked) {
+						beside.centreBlocked = true;
+						return beside;
+					}
 				}
 			}
 			return centre;
@@ -396,6 +399,14 @@ namespace Shelter
 							a_via, static_cast<int>(coverage), distance, (x + 0.5f) * kTexelSize, (y + 0.5f) * kTexelSize);
 					}
 				}
+			}
+		}
+
+		void ForgetRoad(int32_t x, int32_t y)
+		{
+			if (g_roadCache.Remove(x, y)) {
+				++g_revision;
+				g_capDirty = g_roadsDirty = true;
 			}
 		}
 
@@ -962,7 +973,11 @@ namespace Shelter
 			uint8_t    road = 0;
 			const auto reading = readMap(index, cellX, cellY, point, sample, road);
 			if (reading == Reading::kKnown) {
-				if (sample.road) { RememberRoad(cellX, cellY, road, "the height map"); }
+				if (sample.road) {
+					RememberRoad(cellX, cellY, road, "the height map");
+				} else if (heights.caps && heights.roads) {
+					ForgetRoad(cellX, cellY);
+				}
 				const auto describe = [&] { return Describe(point); };
 				take(index, centreOf(cellX, cellY), sample, describe, describe);
 			}
@@ -997,6 +1012,10 @@ namespace Shelter
 			}
 			if (sample.road && !g_roadCache.Contains(cellX, cellY)) {
 				RememberRoad(cellX, cellY, RoadCoverage(tes, cellX, cellY, landZ, rays), "the sweep");
+			} else if (map && (!known || point.known) && !sample.road && !sample.blocked && !sample.centreBlocked && heights.caps && heights.roads) {
+				// Only where the map leaves the answer to rays, and only by the middle of the cell: a road may cover just that,
+				// with an actor on it. By rays alone the road scan also keeps cells whose middle is no road.
+				ForgetRoad(cellX, cellY);
 			}
 			take(index, at, sample, [&] { return "ray " + Describe(sample.roofObject); }, [&] { return "ray " + Describe(sample.capObject); });
 			return Result::kDone;

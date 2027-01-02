@@ -24,6 +24,12 @@ namespace RoadSnowMask
 			road[i] = coverage; x[i] = cellX; y[i] = cellY;
 			return true;
 		}
+		bool Remove(int32_t cellX, int32_t cellY)
+		{
+			if (!Contains(cellX, cellY)) { return false; }
+			road[Index(cellX, cellY)] = 0;
+			return true;
+		}
 		uint8_t Coverage(int32_t cellX, int32_t cellY) const
 		{
 			const auto i = Index(cellX, cellY);
