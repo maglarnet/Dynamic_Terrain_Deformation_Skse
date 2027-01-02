@@ -5,6 +5,7 @@
 #include "PCH.h"
 
 #include "SettingsPage.h"
+#include "ShaderPack.h"
 #include "ShaderReflection.cpp"
 #include "Tessellation.cpp"
 
@@ -116,6 +117,48 @@ namespace
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}
+		Check(Shipped(text, "ShaderPackLightingCompat") == (Settings::shaderPackLightingCompat ? "1" : "0"),
+			"ShaderPackLightingCompat: shipped as the plugin's own default");
+	}
+
+	void Pack()
+	{
+		const std::string w = "snowBuried = saturate(input.WorldPosition.w - 1.0);\n", z = "if (input.LandBlendWeights2.z > 0.0) {}\n";
+		const std::string motion = "GetSSMotionVector(float4(input.WorldPosition.xyz, 1.0), input.PreviousWorldPosition);\n";
+		const std::string wholeMotion = "GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);\n";
+		for (const auto& [source, reads, what] : std::initializer_list<std::tuple<std::string, bool, const char*>>{
+				 { w + z + motion, true, "one that reads both of the land's snow values gets them" },
+				 { motion, false, "one that reads neither does not" },
+				 { w + motion, false, "nor one that reads only the depth" },
+				 { z + motion, false, "nor one that reads only the pressing" },
+				 { "// " + w + "/* " + z + "*/" + motion, false, "nor one that only mentions them" },
+				 { "vsout.WorldPosition.w = 1;\n" + z + motion, false, "nor one that only writes the depth" },
+				 { "input.WorldPosition.wzyx;\n" + z + motion, false, "nor one that reads another part" },
+				 { w + z + wholeMotion, false, "nor one whose motion vectors take the depth for movement" },
+				 { w + z + "GetSSMotionVector( input.WorldPosition , input.PreviousWorldPosition);\n", false, "nor with spaces in that call" },
+				 { w + z + "GetSSMotionVector(/*world*/ input.WorldPosition, input.PreviousWorldPosition);\n", false, "nor with a comment in it" },
+				 { w + z + "GetSSMotionVector(\r\n\t// world\r\n\tinput.WorldPosition,\r\n\tinput.PreviousWorldPosition);\n", false, "nor with line breaks in it" },
+				 { w + z + "GetSSMotionVector /**/ (input . WorldPosition, input.PreviousWorldPosition);\n", false, "nor with the name set apart" },
+				 { w + z + motion + wholeMotion, false, "nor one where only the first of two calls is safe" },
+				 { w + z + "float4 world = input.WorldPosition;\nGetSSMotionVector(world, input.PreviousWorldPosition);\n", false, "nor one that copies the position first" },
+				 { w + z + "GetSSMotionVector(world, input.PreviousWorldPosition);\n", false, "nor one whose call cannot be told" },
+				 { w + z + "GetSSMotionVector(float4(input.WorldPosition.xyz, input.WorldPosition.w), input.PreviousWorldPosition);\n", false, "nor one that puts the depth back in" },
+				 { w + z + "GetSSMotionVector(float4(input.WorldPosition.xyz, 1.0) * scale, input.PreviousWorldPosition);\n", false, "nor one that goes on after its 1" },
+				 { w + z + "mul(ViewProj, input.WorldPosition);\n" + motion, false, "nor one that takes the whole position elsewhere" },
+				 { w + z + "#define MOVE GetSSMotionVector\n" + motion, false, "nor one that gives the call another name" },
+				 { w + z, false, "nor one without motion vectors to judge by" },
+				 { "saturate( input.WorldPosition /*depth*/ .w - 1.0 );\nif (input.LandBlendWeights2 . z > 0.0) {}\nGetSSMotionVector(\r\n\tfloat4( input.WorldPosition.xyz, // whole\r\n\t1.0f ),\r\n\tinput.PreviousWorldPosition);\n",
+					 true, "one that reads both and is safe gets them however it is laid out" },
+				 { "", false, "nor one that cannot be read" } }) {
+			Check(ShaderPack::ReadsSnowValues(source) == reads, std::format("shader pack: {}", what));
+		}
+		Check(!Settings::shaderPackDetected && !Settings::ShaderPackLightingActive(), "shader pack: until one is found the values stay off");
+		Settings::shaderPackDetected = true;
+		Check(Settings::ShaderPackLightingActive(), "shader pack: once found they are on");
+		Settings::shaderPackLightingCompat = false;
+		Check(!Settings::ShaderPackLightingActive(), "shader pack: ShaderPackLightingCompat = 0 keeps them off");
+		Settings::shaderPackLightingCompat = true;
+		Settings::shaderPackDetected = false;
 	}
 
 	Reflection::Signature Land()
@@ -229,6 +272,7 @@ int main(int a_argc, char** a_argv)
 {
 	Ini();
 	Defaults(a_argc > 1 ? a_argv[1] : SHIPPED_INI);
+	Pack();
 	Shaders();
 	std::printf("%s\n", g_failures ? "SETTINGS PAGE: FAILED" : "SETTINGS PAGE: ALL PASS");
 	return g_failures ? 1 : 0;

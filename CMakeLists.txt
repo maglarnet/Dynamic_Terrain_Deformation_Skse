@@ -28,6 +28,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/ObjectStamps.cpp
     src/LogFile.cpp
     src/Profiler.cpp
+    src/ShaderPack.cpp
     src/ShaderReflection.cpp
     src/ShaderRegistry.cpp
     src/SceneCapture.cpp
@@ -96,7 +97,7 @@ if(BUILD_OFFLINE_TOOLS)
     )
 
     target_compile_features(ShaderGen PRIVATE cxx_std_23)
-    target_link_libraries(ShaderGen PRIVATE d3dcompiler.lib dxguid.lib)
+    target_link_libraries(ShaderGen PRIVATE d3d11.lib d3dcompiler.lib dxguid.lib)
 
     add_executable(ShaderRegistryTest tools/offline/ShaderRegistryTest.cpp)
     target_include_directories(ShaderRegistryTest PRIVATE

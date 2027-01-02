@@ -141,6 +141,13 @@ namespace Settings
 
 	inline bool enableSurfaceMaterial{ true };
 
+	inline bool shaderPackLightingCompat{ true };
+
+	// Not a setting: the shader pack in use reads the land's snow values (ShaderPack::Detect).
+	inline bool shaderPackDetected{ false };
+
+	inline bool ShaderPackLightingActive() { return shaderPackLightingCompat && shaderPackDetected; }
+
 	inline bool enableSurfaceClassification{ true };
 
 	inline bool logSurfaceClassification{ false };

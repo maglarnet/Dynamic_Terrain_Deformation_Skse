@@ -9,6 +9,7 @@
 #include "LogFile.h"
 #include "MagicImpacts.h"
 #include "Settings.h"
+#include "ShaderPack.h"
 #include "ShaderRegistry.h"
 #include "SnowCoverage.h"
 #include "Shelter.h"
@@ -18,6 +19,7 @@ namespace
 {
 	void OnDataLoaded()
 	{
+		ShaderPack::Detect();
 		Settings::Load();
 
 		Surfaces::LoadProfiles();

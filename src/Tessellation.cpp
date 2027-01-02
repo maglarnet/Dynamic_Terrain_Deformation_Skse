@@ -69,7 +69,9 @@ namespace Tessellation
 				"static const float kWaveLen       = {:.4f}f;\n"
 				"static const float kGradEps       = {:.4f}f;\n"
 
-				"static const float kGradFlat      = 1.0e-4f;\n\n",
+				"static const float kGradFlat      = 1.0e-4f;\n"
+				"static const float kSteepNormalZ  = 0.05f;\n"
+				"static const float kLeastNormalZ  = 0.25f;\n\n",
 				Settings::tessellationMaxFactor, Settings::tessellationTargetSpacing,
 				Settings::tessellationRaiseSpacing,
 				a_mode == Mode::kAuthoredSnow ? 0.0f :
@@ -95,6 +97,14 @@ namespace Tessellation
 					"\tfloat4 Material;\n"
 					"}};\n\n",
 					kMaterialSlot);
+			}
+
+			if (a_mode == Mode::kLandscape && Settings::ShaderPackLightingActive()) {
+				out +=
+					"static const float kPackSnowRaise    = 0.5f;\n"
+					"static const float kPackBuryDepth    = 2.0f;\n"
+					"static const float kPackBlanketDepth = 4.0f;\n"
+					"static const float kPackWetness      = 0.65f;\n\n";
 			}
 
 			out += TerrainDepthCorrection::source;
@@ -125,7 +135,7 @@ namespace Tessellation
 					"\t\t                                                xy / kClipmapWorldSize1, 0.0f)";
 
 				const char* const lift =
-					"\tfloat  d  = kLift;\n";
+					"\tprecise float d = kLift;\n";
 
 				if (Settings::useClipmap && field) {
 
@@ -262,7 +272,7 @@ namespace Tessellation
 					// The camera collides with the ground under the raise; sink the raise
 					// around it so the near plane never cuts into snow. Eye is at the origin.
 					out +=
-						"\tfloat raised = lift * fade;\n"
+						"\tprecise float raised = lift * fade;\n"
 						"\tconst float duck = 1.0f - smoothstep(kCameraDuckInner, kCameraDuckOuter,\n"
 						"\t\tlength(worldPosition.xy));\n"
 						"\traised = lerp(raised,\n"
@@ -405,10 +415,17 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 					std::max(Settings::tessellationBoundDepth, 1e-4f));
 			}
 
+			// Both triangles of an edge must measure it from the same end, or their factors can differ.
+			const char* const oneWay =
+				"\tconst bool swap = (p.x > q.x) || (p.x == q.x && (p.y > q.y || (p.y == q.y && p.z > q.z)));\n"
+				"\tconst float3 a = swap ? q : p, b = swap ? p : q;\n";
+
 			if (Settings::useClipmap) {
 				out +=
-					"float EdgeFactor(float3 a, float3 b)\n"
-					"{\n"
+					"float EdgeFactor(float3 p, float3 q)\n"
+					"{\n";
+				out += oneWay;
+				out +=
 					"\tconst float length2 = length(b - a);\n"
 					"\tconst float near    =\n"
 					"\t\tclamp(length2 / kTargetSpacing, 1.0f, kMaxTess);\n"
@@ -450,11 +467,12 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				}
 			} else {
 				out +=
-					"float EdgeFactor(float3 a, float3 b)\n"
-					"{\n"
+					"float EdgeFactor(float3 p, float3 q)\n"
+					"{\n";
+				out += oneWay;
+				out +=
 					"\treturn clamp(length(b - a) / kTargetSpacing, 1.0f, kMaxTess);\n"
-					"}\n\n"
-				;
+					"}\n\n";
 			}
 
 			if (a_mode == Mode::kBloodDecal) { out += PatchArea::source; }
@@ -523,20 +541,18 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 
 			return std::format(
 				"\n\t\n"
-				"\tconst float2 hNeighbour = float2(\n"
-				"\t\tSurfaceOffset(basePos + float3(kGradEps, 0.0f, 0.0f)),\n"
-				"\t\tSurfaceOffset(basePos + float3(0.0f, kGradEps, 0.0f)));\n"
-				"\tconst float2 fieldGrad = (hNeighbour - rise) / kGradEps;\n\n"
-
-				"\tif (dot(fieldGrad, fieldGrad) > kGradFlat * kGradFlat) {{\n"
+				"\tconst float2 fieldGrad = float2(\n"
+				"\t\tSurfaceOffset(basePos + float3(kGradEps, 0.0f, 0.0f)) - SurfaceOffset(basePos - float3(kGradEps, 0.0f, 0.0f)),\n"
+				"\t\tSurfaceOffset(basePos + float3(0.0f, kGradEps, 0.0f)) - SurfaceOffset(basePos - float3(0.0f, kGradEps, 0.0f))) * (0.5f / kGradEps);\n"
+				"\tconst float3 N0 = normalize(float3(o.f{0}.z, o.f{1}.z, o.f{2}.z));\n\n"
+				"\tif (dot(fieldGrad, fieldGrad) > kGradFlat * kGradFlat && N0.z > kSteepNormalZ) {{\n"
 				"\t\tconst float3 T0 = float3(o.f{0}.x, o.f{1}.x, o.f{2}.x);\n"
-				"\t\tconst float3 B0 = float3(o.f{0}.y, o.f{1}.y, o.f{2}.y);\n"
-				"\t\tconst float3 N0 = normalize(float3(o.f{0}.z, o.f{1}.z, o.f{2}.z));\n\n"
-
-				"\t\tconst float nz = (abs(N0.z) < 1e-4f) ? (N0.z >= 0.0f ? 1e-4f : -1e-4f) : N0.z;\n"
-				"\t\tconst float2 grad = (-N0.xy / nz) + fieldGrad;\n"
-				"\t\tconst float3 N = normalize(float3(-grad, 1.0f));\n\n"
-
+				"\t\tconst float3 B0 = float3(o.f{0}.y, o.f{1}.y, o.f{2}.y);\n\n"
+				"\t\tfloat3 N = normalize(float3(N0.xy / N0.z - fieldGrad, 1.0f));\n"
+				"\t\tconst float minZ = min(kLeastNormalZ, N0.z);\n"
+				"\t\tif (N.z < minZ) {{\n"
+				"\t\t\tN = float3(N.xy * (sqrt(1.0f - minZ * minZ) / max(length(N.xy), 1e-6f)), minZ);\n"
+				"\t\t}}\n\n"
 				"\t\tconst float  handed = (dot(cross(N0, T0), B0) < 0.0f) ? -1.0f : 1.0f;\n"
 				"\t\tfloat3 T = T0 - N * dot(N, T0);\n"
 				"\t\tT = (dot(T, T) > 1e-8f) ? normalize(T) : normalize(cross(float3(0.0f, 1.0f, 0.0f), N));\n"
@@ -546,6 +562,27 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\t\to.f{2} = float3(T.z, B.z, N.z);\n"
 				"\t}}\n",
 				t0, t1, t2);
+		}
+
+		// The game's own land shader, drawn while the pack still builds its own, hands on TEXCOORD8 to 10; there a
+		// WorldPosition.w other than 1 is movement.
+		bool PackReadsSnowValues(const Reflection::Signature& a_signature)
+		{
+			return Settings::ShaderPackLightingActive() && IndexOf(a_signature, "TEXCOORD", 8) < 0;
+		}
+
+		// How deep the land lies under its raised snow: exactly 1 where nothing is raised.
+		std::string EmitSnowDepth(const Reflection::Signature& a_signature)
+		{
+			const int world = IndexOf(a_signature, "POSITION", 1);
+			if (!PackReadsSnowValues(a_signature) || world < 0 || !Settings::enableSnowRaise ||
+				!Settings::useClipmap || Settings::snowRaiseHeight <= 0.0f) {
+				return {};
+			}
+			return std::format(
+				"\n\to.f{}.w = 1.0f + saturate(max(raise + shift, 0.0f) / kPackBuryDepth) *\n"
+				"\t\tsaturate(raise / kPackBlanketDepth);\n",
+				world);
 		}
 
 		std::string EmitBlendWeights(const Reflection::Signature& a_signature)
@@ -561,11 +598,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				return {};
 			}
 
-			return std::format(
-				"\n\t\n"
-				"\tconst int revealLayer = (int)Material.x;\n"
-				"\tconst int snowLayer   = (int)Material.z;\n"
-				"\tif (revealLayer >= 0) {{\n"
+			const std::string snowShare = std::format(
 				"\t\tconst float4 snowSel1 = float4(\n"
 				"\t\t\tsnowLayer == 0 ? 1.0f : 0.0f, snowLayer == 1 ? 1.0f : 0.0f,\n"
 				"\t\t\tsnowLayer == 2 ? 1.0f : 0.0f, snowLayer == 3 ? 1.0f : 0.0f);\n"
@@ -575,9 +608,30 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\t\tconst float total = dot(o.f{0}, 1.0f) + o.f{1}.x + o.f{1}.y;\n"
 				"\t\tconst float snowW = dot(o.f{0}, snowSel1) + dot(o.f{1}.xy, snowSel2);\n"
 				"\t\tconst float snowFrac =\n"
-				"\t\t\tsnowLayer >= 0 ? saturate(snowW / max(total, 1e-4f)) : 1.0f;\n\n"
-				"\t\tconst float blendAmount =\n"
-				"\t\t\tsaturate(-shift / Material.y) * Material.w * snowFrac;\n"
+				"\t\t\tsnowLayer >= 0 ? saturate(snowW / max(total, 1e-4f)) : 1.0f;\n\n",
+				w1, w2);
+
+			std::string out =
+				"\n\t\n"
+				"\tconst int revealLayer = (int)Material.x;\n"
+				"\tconst int snowLayer   = (int)Material.z;\n"
+				"\tconst float blendFactor = saturate(-shift / Material.y) * Material.w;\n";
+
+			if (PackReadsSnowValues(a_signature)) {
+				// Before the reveal below changes the weights: the snow share is the land's own.
+				out += "\t{\n" + snowShare + std::format(
+					"\t\tconst float pressed = saturate(-shift / max(Material.y, 1e-3f)) * Material.w;\n"
+					"\t\tconst bool  onSnow  = raise > kPackSnowRaise || (snowLayer >= 0 && snowFrac > 0.5f);\n"
+					// Packed snow needs snow left under it: none where a print goes through the raised snow.
+					"\t\tconst float packed  = raise > 0.0f ?\n"
+					"\t\t\tsaturate(max(raise + shift, 0.0f) / max(Material.y, 1e-3f)) : 1.0f;\n"
+					"\t\to.f{}.z = onSnow ? pressed * packed : -pressed * kPackWetness;\n"
+					"\t}}\n",
+					w2);
+			}
+
+			out += "\t[branch] if (revealLayer >= 0 && blendFactor > 0.0f) {\n" + snowShare + std::format(
+				"\t\tconst float blendAmount = blendFactor * snowFrac;\n"
 				"\t\tconst float4 target1 = float4(\n"
 				"\t\t\trevealLayer == 0 ? 1.0f : 0.0f, revealLayer == 1 ? 1.0f : 0.0f,\n"
 				"\t\t\trevealLayer == 2 ? 1.0f : 0.0f, revealLayer == 3 ? 1.0f : 0.0f);\n"
@@ -588,6 +642,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				"\t\to.f{1}.xy = lerp(o.f{1}.xy, target2 * total, blendAmount);\n"
 				"\t}}\n",
 				w1, w2);
+			return out;
 		}
 
 		std::string EmitFieldDebug(const Reflection::Signature& a_signature)
@@ -677,7 +732,13 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 					static_cast<D3D_REGISTER_COMPONENT_TYPE>(e.componentType) ==
 					D3D_REGISTER_COMPONENT_FLOAT32;
 
-				if (isFloat) {
+				if (static_cast<int>(i) == clipIdx) {
+					// precise all the way to the position: the depth and colour passes must put a point on the same bits.
+					out += std::format(
+						"\tprecise float4 clip = patch[0].f{0} * bary.x + patch[1].f{0} * bary.y + patch[2].f{0} * bary.z;\n"
+						"\to.f{0} = clip;\n",
+						i);
+				} else if (isFloat) {
 					out += std::format(
 						"\to.f{0} = patch[0].f{0} * bary.x + patch[1].f{0} * bary.y + patch[2].f{0} * bary.z;\n",
 						i);
@@ -689,11 +750,13 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			if (displace) {
 
 				out += std::format(
-					"\n\tconst float3 basePos = ReconstructWorld(o.f{0});\n"
-					"\tconst float  shift   = Displacement(basePos);\n"
-					"\tconst float  rise    = shift + SnowRaise(basePos);\n\n"
+					"\n\tprecise const float3 basePos = ReconstructWorld(clip);\n"
+					"\tprecise const float  shift   = Displacement(basePos);\n"
+					"\tprecise const float  raise   = SnowRaise(basePos);\n"
+					"\tprecise const float  rise    = RiseInFront(clip, CameraProj, shift + raise);\n\n"
 
-					"\to.f{0} += mul(CameraViewProj, float4(0.0f, 0.0f, rise, 0.0f));\n",
+					"\tclip = RaiseClipPosition(clip, CameraViewProj, CameraProj, rise);\n"
+					"\to.f{0} = clip;\n",
 					clipIdx);
 
 				if (worldIdx >= 0) {
@@ -714,6 +777,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				}
 				if (a_mode == Mode::kLandscape) {
 					out += EmitNormalRecompute(a_signature);
+					out += EmitSnowDepth(a_signature);
 					out += EmitBlendWeights(a_signature);
 
 					out += EmitFieldDebug(a_signature);

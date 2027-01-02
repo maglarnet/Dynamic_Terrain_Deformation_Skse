@@ -75,7 +75,8 @@ bool SurfacesDiffer(float a, float b, float band)
 float SurfaceWeight(float code, float z, float band, bool land)
 {
 	if (SurfaceIsNone(code) || (land && !SurfaceIsMesh(code))) { return land ? 1.0f : 0.0f; }
-	return 1.0f - smoothstep(band * 0.75f, band, abs(SurfaceHeight(code) - z));
+	precise const float weight = 1.0f - smoothstep(band * 0.75f, band, abs(SurfaceHeight(code) - z));
+	return weight;
 }
 float GatedField(Texture2D<float> heights, Texture2D<float> surfaces, SamplerState state,
 	float2 uv, float texels, float z, float band, bool land)
@@ -89,7 +90,8 @@ float GatedField(Texture2D<float> heights, Texture2D<float> surfaces, SamplerSta
 		SurfaceWeight(codes.z, z, band, land), SurfaceWeight(codes.w, z, band, land));
 	const float2 f = frac(uv * texels - 0.5f);
 	const float4 v = h * w;
-	return lerp(lerp(v.w, v.z, f.x), lerp(v.x, v.y, f.x), f.y);
+	precise const float height = lerp(lerp(v.w, v.z, f.x), lerp(v.x, v.y, f.x), f.y);
+	return height;
 }
 )";
 }

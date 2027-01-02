@@ -54,7 +54,8 @@ float Displacement(float3 relativePosition) {
  [branch] if (kCoarseLevel && inWindow < 1.0f && inWindow1 > 0.0f) {
   coarse = GatedField(ClipmapHeight1, ClipmapSurface1, ClipmapSampler, p.xy / kFieldWorld1, kFieldTexels, p.z, kSurfaceBand, false);
  }
- return kCoarseLevel ? lerp(coarse, fine, inWindow) * inWindow1 : fine * inWindow;
+ precise const float height = kCoarseLevel ? lerp(coarse, fine, inWindow) * inWindow1 : fine * inWindow;
+ return height;
 }
 float SnowRaise(float3 p) { return 0; }
 float SurfaceOffset(float3 p) { return Displacement(p); }
