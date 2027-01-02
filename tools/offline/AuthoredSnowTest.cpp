@@ -193,6 +193,24 @@ int main() {
         bool found = false;
         wide.ForEach(7400, 7400, [&](uint32_t i) { found |= Height(huge[i], 7400, 7400, z, gx, gy); });
         Require(found, "a face spanning the whole grid was lost");
+        Require(IsLodTexture("textures\\lod\\snow01.dds") &&
+                    IsLodTexture("textures\\terrain\\dyndolod\\snow01.dds") &&
+                    IsLodTexture("textures\\landscape\\snow01_lod4.dds") &&
+                    !IsLodTexture("textures\\landscape\\snow01.dds"),
+                "LOD texture detection excludes LOD paths and keeps real snow");
+        Require(!MatchesTexture("textures\\lod\\snow01.dds", "snow0") &&
+                    MatchesTexture("textures\\landscape\\snow01.dds", "snow0"),
+                "MatchesTexture filters out LOD textures");
+        Require(grid.AnyInBox(100, 100, 200, 200, [&](uint32_t i) {
+                    return TriangleIntersectsBox(faces[i], 100, 100, 0, 200, 200, 20);
+                }),
+                "box query hits overlapping z=10 faces");
+        Require(!grid.AnyInBox(100, 100, 200, 200, [&](uint32_t i) {
+                    return TriangleIntersectsBox(faces[i], 100, 100, 80, 200, 200, 160);
+                }),
+                "box query rejects z-disjoint roof/ground stamp");
+        Require(!grid.AnyInBox(-200, -200, -50, -50, [&](uint32_t) { return true; }),
+                "box query outside mesh visits nothing");
         std::printf("PASS face grid: %zu points on 3,200 faces, at most %zu tested each; spanning faces kept\n", tested,
                     most);
 
