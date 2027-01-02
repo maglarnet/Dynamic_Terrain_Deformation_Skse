@@ -18,6 +18,7 @@ namespace Settings
 
 	inline bool terrainBlendingCompatibility{ true };
 	inline bool terrainBlendingCullBackfaces{ true };
+	inline bool tessellationFrustumCull{ true };
 
 	inline bool enableDepthPass{ true };
 
