@@ -16,6 +16,7 @@
 #include "Globals.h"
 #include "PCH.h"
 #include "Profiler.h"
+#include "SnowBounds.h"
 #include "SurfaceProfiles.h"
 #include "TerrainActivity.h"
 
@@ -194,12 +195,20 @@ namespace AuthoredSnow {
             return ok;
         }
 
+        // The bound the game gave the mesh: SnowBounds widens that of the meshes held here.
+        RE::NiBound OwnBound(const RE::BSGeometry& geometry) {
+            auto bound = geometry.worldBound;
+            bound.radius = SnowBounds::Own(geometry).world;
+            return bound;
+        }
+
         Mesh* Capture(RE::BSGeometry* geometry, bool readback, RE::ObjectRefHandle owner = {}) {
             if (!geometry || !Matches(geometry)) return nullptr;
             auto* tri = geometry->AsTriShape();
             auto& runtime = geometry->GetGeometryRuntimeData();
             auto* data = runtime.rendererData;
-            if (!std::isfinite(geometry->worldBound.radius) || geometry->worldBound.radius <= 0 ||
+            const auto own = SnowBounds::Own(*geometry);
+            if (!std::isfinite(own.world) || own.world <= 0 ||
                 !std::isfinite(geometry->world.scale) || geometry->world.scale <= 0)
                 return nullptr;
             if (!tri || !data || runtime.skinInstance ||
@@ -240,6 +249,7 @@ namespace AuthoredSnow {
                 } else if (sameShape && SamePlace(m.transform, geometry->world)) {
                     m.seen = now;
                     if (owner) m.owner = owner;
+                    SnowBounds::NoteMesh(geometry);
                     return &m;
                 }
                 if (!settled) {
@@ -324,7 +334,7 @@ namespace AuthoredSnow {
             }
             const auto started = Clock::now();
             std::vector<RE::NiPoint3> half, full;
-            const float diameter = std::max(2 * geometry->GetModelData().modelBound.radius, 1.0f);
+            const float diameter = std::max(2 * own.model, 1.0f);
             auto decode = [&](bool fp, std::vector<RE::NiPoint3>& out) {
                 if (stride < (fp ? 12u : 8u)) return std::numeric_limits<float>::infinity();
                 out.resize(counts.vertexCount);
@@ -364,7 +374,7 @@ namespace AuthoredSnow {
             m.id = g_nextID++;
             m.renderer = data;
             m.transform = geometry->world;
-            m.bound = geometry->worldBound;
+            m.bound = OwnBound(*geometry);
             m.vertices = counts.vertexCount;
             m.triangles = counts.triangleCount;
             m.owner = owner;
@@ -420,6 +430,7 @@ namespace AuthoredSnow {
                              geometry->name.c_str(), ms, m.faces.size(), counts.vertexCount,
                              vb.empty() && ib.empty() ? "CPU" : "GPU readback");
             }
+            SnowBounds::NoteMesh(geometry);
             return &g_meshes.emplace(geometry, std::move(m)).first->second;
         }
     }
@@ -440,6 +451,14 @@ namespace AuthoredSnow {
     bool Held() {
         std::lock_guard guard(g_lock);
         return !g_meshes.empty();
+    }
+
+    std::unordered_set<const void*> HeldMeshes() {
+        std::unordered_set<const void*> held;
+        std::lock_guard guard(g_lock);
+        for (const auto& [key, m] : g_meshes)
+            if (!m.moving) held.insert(key);
+        return held;
     }
 
     bool Listed() { return g_anyListed.load(std::memory_order_relaxed); }
@@ -658,7 +677,7 @@ namespace AuthoredSnow {
         std::lock_guard guard(g_lock);
         auto it = g_meshes.find(geometry);
         if (it == g_meshes.end()) {
-            const auto& b = geometry->worldBound;
+            const auto b = OwnBound(*geometry);
             if (std::abs(g_anchor.x - b.center.x) > b.radius + 128 ||
                 std::abs(g_anchor.y - b.center.y) > b.radius + 128 ||
                 std::abs(g_anchor.z - b.center.z) > b.radius + 128)

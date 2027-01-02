@@ -237,6 +237,8 @@ namespace Settings
 			snowRaiseFadeBand = Clamped(key, AsFloat(key, value, 4000.0f), 1.0f, 8192.0f);
 		} else if (key == "SnowRaiseCameraClearance") {
 			snowRaiseCameraClearance = Clamped(key, AsFloat(key, value, 20.0f), 1.0f, 256.0f);
+		} else if (key == "ExpandSnowWorldBounds") {
+			expandSnowWorldBounds = AsBool(value);
 		} else if (key == "SnowCoverageBudget") {
 			snowCoverageBudget = static_cast<int>(
 				Clamped(key, AsFloat(key, value, 2048), 1.0f, 65536.0f));
@@ -732,9 +734,9 @@ namespace Settings
 			tessellationTargetSpacing, tessellationMaxFactor);
 
 		logger::info("Snow raise: enabled={} | height={} | weather={} | distance={} "
-					 "fade={} | coverage budget={}/frame | camera clearance={}",
+					 "fade={} | coverage budget={}/frame | camera clearance={} | bounds cover the snow={}",
 			enableSnowRaise, snowRaiseHeight, snowRaiseWeather, snowRaiseDistance,
-			snowRaiseFadeBand, snowCoverageBudget, snowRaiseCameraClearance);
+			snowRaiseFadeBand, snowCoverageBudget, snowRaiseCameraClearance, expandSnowWorldBounds);
 
 			if (enableStaticProbe) {
 				logger::warn("Trap 8 probe is ON: static meshes are routed through the hull "

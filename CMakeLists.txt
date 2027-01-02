@@ -32,6 +32,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     src/ShaderRegistry.cpp
     src/SceneCapture.cpp
     src/Shelter.cpp
+    src/SnowBounds.cpp
     src/SnowCoverage.cpp
     src/SnowSparkle.cpp
     src/SnowSurface.cpp

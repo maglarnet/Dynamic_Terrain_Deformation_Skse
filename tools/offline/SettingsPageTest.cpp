@@ -25,6 +25,7 @@ namespace Clipmap
 }
 namespace SnowCoverage
 {
+	bool Ready() { return false; }
 	void BindDomain(ID3D11DeviceContext*) {}
 	void UnbindDomain(ID3D11DeviceContext*) {}
 }
@@ -43,10 +44,22 @@ namespace Profiler
 }
 
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <thread>
 #include <wrl/client.h>
+
+// The plugin's own reader of the INI.
+namespace Surfaces
+{
+	std::filesystem::file_time_type ProfilesWriteTime() { return {}; }
+}
+namespace LogFile
+{
+	void Write(bool) {}
+}
+#include "Settings.cpp"
 
 namespace
 {
@@ -116,6 +129,17 @@ namespace
 			Check(item.least < item.most && item.standard >= item.least && item.standard <= item.most,
 				std::format("{}: its default is on the slider", item.key));
 		}
+		Check(Shipped(text, "ExpandSnowWorldBounds") == (Settings::expandSnowWorldBounds ? "1" : "0"),
+			"ExpandSnowWorldBounds: shipped as the plugin's own default");
+	}
+
+	void Read()
+	{
+		const bool bounds = Settings::expandSnowWorldBounds;
+		Check(Settings::Change("ExpandSnowWorldBounds", "0") && !Settings::expandSnowWorldBounds &&
+				  Settings::Change("ExpandSnowWorldBounds", "1") && Settings::expandSnowWorldBounds,
+			"ExpandSnowWorldBounds: read as written");
+		Settings::expandSnowWorldBounds = bounds;
 	}
 
 	Reflection::Signature Land()
@@ -229,6 +253,7 @@ int main(int a_argc, char** a_argv)
 {
 	Ini();
 	Defaults(a_argc > 1 ? a_argv[1] : SHIPPED_INI);
+	Read();
 	Shaders();
 	std::printf("%s\n", g_failures ? "SETTINGS PAGE: FAILED" : "SETTINGS PAGE: ALL PASS");
 	return g_failures ? 1 : 0;
