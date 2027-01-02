@@ -13,7 +13,7 @@ namespace Tessellation
 		ID3D11Buffer* domainBuffers[4]{};
 		ID3D11Buffer* hullBuffers[4]{};
 		ID3D11ShaderResourceView* domainViews[6]{};
-		ID3D11ShaderResourceView* hullViews[2]{};
+		ID3D11ShaderResourceView* hullViews[4]{};
 		ID3D11SamplerState* domainSamplers[3]{};
 
 		SavedResources() = default;
@@ -41,7 +41,7 @@ namespace Tessellation
 			context->DSGetConstantBuffers(10, 4, domainBuffers);
 			context->HSGetConstantBuffers(10, 4, hullBuffers);
 			context->DSGetShaderResources(0, 6, domainViews);
-			context->HSGetShaderResources(0, 2, hullViews);
+			context->HSGetShaderResources(0, 4, hullViews);
 			context->DSGetSamplers(0, 3, domainSamplers);
 		}
 
@@ -50,7 +50,7 @@ namespace Tessellation
 			context->DSSetConstantBuffers(10, 4, domainBuffers);
 			context->HSSetConstantBuffers(10, 4, hullBuffers);
 			context->DSSetShaderResources(0, 6, domainViews);
-			context->HSSetShaderResources(0, 2, hullViews);
+			context->HSSetShaderResources(0, 4, hullViews);
 			context->DSSetSamplers(0, 3, domainSamplers);
 			Release();
 		}
