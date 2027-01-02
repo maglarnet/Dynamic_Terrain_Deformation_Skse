@@ -433,6 +433,8 @@ namespace Settings
 			bloodDecalTexturePrefixes = value;
 		} else if (key == "AsyncShaderCompilation") {
 			asyncShaderCompilation = AsBool(value);
+		} else if (key == "ShaderDiskCache") {
+			shaderDiskCache = AsBool(value);
 		} else if (key == "SnowStampRimSpan") {
 			snowStampRimSpan = Clamped(key, AsFloat(key, value, 0.7f), -1.0f, 16.0f);
 		} else if (key == "SnowStampReposeRate") {

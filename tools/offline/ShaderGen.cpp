@@ -189,6 +189,7 @@ void CheckAsyncCompiler()
         Tessellation::EmitPatchConstants(true);
     ShaderCompiler::Worker worker;
     auto job = std::make_shared<ShaderCompiler::Job>();
+    job->useDiskCache = false;
     job->hullSource = common + Tessellation::EmitHull(Settings::tessellationWinding);
     job->domainSource = common + Tessellation::EmitDomain(signature, displace, Tessellation::Mode::kLandscape);
     worker.Submit(job);
