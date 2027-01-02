@@ -6,12 +6,15 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "AuthoredSnowMath.h"
 #include "MeshSnowSurface.h"
+#include "ShaderCompiler.h"
 #include "SnowMarkDepth.h"
 using Microsoft::WRL::ComPtr;
 void Require(bool ok, const char* message) {
@@ -44,10 +47,181 @@ namespace {
         const float bottom = at(i, j + 1) + (at(i + 1, j + 1) - at(i, j + 1)) * fx;
         return top + (bottom - top) * fy;
     }
+    // The DXBC disk cache: cold miss writes a file, warm hit returns identical bytes, any source change misses,
+    // corrupt or truncated files are rejected and rewritten, and InvalidateCache removes the entry.
+    void TestShaderDiskCache() {
+        namespace fs = std::filesystem;
+        {
+            ShaderCompiler::detail::Sha256 sha;
+            sha.Update("abc", 3);
+            Require(ShaderCompiler::detail::ToHex(sha.Final()) ==
+                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "SHA-256 matches the FIPS 180-4 'abc' vector");
+        }
+
+        const fs::path previous = ShaderCompiler::GetCacheDirectory();
+        Require(!previous.empty(), "a default cache directory exists");
+        const fs::path dir = fs::temp_directory_path() /
+                             ("NMN_ShaderCacheTest_" + std::to_string(GetCurrentProcessId()) + "_" +
+                              std::to_string(GetTickCount64()));
+        struct Restore {
+            fs::path previous, dir;
+            ~Restore() {
+                ShaderCompiler::SetCacheDirectory(previous);
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        } restore{previous, dir};
+        ShaderCompiler::SetCacheDirectory(dir);
+        Require(ShaderCompiler::GetCacheDirectory() == dir, "the cache directory can be redirected");
+
+        const std::string common = "struct CP { float3 p : POSITION; };\n"
+                                   "struct PC { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };\n";
+        const std::string hull = common +
+                                 "PC Patch(InputPatch<CP, 3> ip) { PC o; o.e[0] = o.e[1] = o.e[2] = 2; o.i = 2; "
+                                 "return o; }\n"
+                                 "[domain(\"tri\")] [partitioning(\"integer\")] [outputtopology(\"triangle_cw\")]\n"
+                                 "[outputcontrolpoints(3)] [patchconstantfunc(\"Patch\")]\n"
+                                 "CP main(InputPatch<CP, 3> ip, uint i : SV_OutputControlPointID) { return ip[i]; }\n"
+                                 "// variant a\n";
+        const std::string domain = common +
+                                   "[domain(\"tri\")] float4 main(PC pc, float3 b : SV_DomainLocation, "
+                                   "const OutputPatch<CP, 3> p) : SV_Position {\n"
+                                   " return float4(p[0].p * b.x + p[1].p * b.y + p[2].p * b.z, 1); }\n";
+        std::string changed = hull;
+        changed[changed.size() - 2] = 'b';
+
+        struct Result {
+            bool fromCache;
+            std::string key;
+            std::vector<uint8_t> hull, domain;
+        };
+        const auto compile = [&](const std::string& hs, bool useDisk = true) {
+            ShaderCompiler::Job job;
+            job.hullSource = hs;
+            job.domainSource = domain;
+            job.useDiskCache = useDisk;
+            ShaderCompiler::Compile(job);
+            if (!job.error.empty()) std::printf("%s\n", job.error.c_str());
+            Require(job.ready.load() && job.hull && job.domain && job.error.empty(), "the test pair compiles");
+            Require(job.cacheKey.size() == 64, "cache keys are 64 hex characters");
+            const auto bytes = [](ID3DBlob* blob) {
+                const auto* data = static_cast<const uint8_t*>(blob->GetBufferPointer());
+                return std::vector<uint8_t>(data, data + blob->GetBufferSize());
+            };
+            return Result{job.fromCache, job.cacheKey, bytes(job.hull), bytes(job.domain)};
+        };
+
+        const auto cold = compile(hull);
+        const fs::path file = dir / (cold.key + ".dxbc");
+        Require(!cold.fromCache && fs::exists(file), "a cold compile misses and writes the .dxbc file");
+        Require(fs::file_size(file) == sizeof(ShaderCompiler::detail::CacheHeader) + cold.hull.size() + cold.domain.size(),
+                "the file holds the header and both stages");
+
+        const auto warm = compile(hull);
+        Require(warm.fromCache && warm.key == cold.key && warm.hull == cold.hull && warm.domain == cold.domain,
+                "a warm compile hits with byte-identical blobs");
+        Require(!compile(hull, false).fromCache, "useDiskCache = false never reads the file");
+
+        const auto other = compile(changed);
+        Require(!other.fromCache && other.key != cold.key, "a one-character source change misses with a new key");
+
+        {
+            std::fstream poke(file, std::ios::binary | std::ios::in | std::ios::out);
+            poke.seekg(std::streamoff(sizeof(ShaderCompiler::detail::CacheHeader) + 1));
+            const int byte = poke.get();
+            poke.seekp(std::streamoff(sizeof(ShaderCompiler::detail::CacheHeader) + 1));
+            poke.put(char(byte ^ 0xFF));
+            Require(poke.good(), "payload byte corrupted");
+        }
+        const auto corrupt = compile(hull);
+        Require(!corrupt.fromCache && corrupt.hull == cold.hull, "a corrupt payload is rejected and recompiled");
+        const auto healed = compile(hull);
+        Require(healed.fromCache && healed.hull == cold.hull && healed.domain == cold.domain,
+                "the rewritten file hits again");
+
+        fs::resize_file(file, fs::file_size(file) - 5);
+        Require(!compile(hull).fromCache, "a truncated file is rejected and recompiled");
+        Require(compile(hull).fromCache, "the file is rewritten after truncation");
+
+        // A file 1.3.0 wrote (version 1, no release in the header), even under this very name, is not read.
+        {
+            struct Header13 {
+                char magic[8];
+                uint32_t version, flags;
+                uint8_t sourceSha[32];
+                uint32_t hullSize, domainSize;
+                uint8_t payloadSha[32];
+            } old{};
+            static_assert(sizeof(Header13) == 88);
+            ShaderCompiler::detail::CacheHeader current{};
+            std::ifstream(file, std::ios::binary).read(reinterpret_cast<char*>(&current), sizeof(current));
+            Require(std::string(current.release) == "1.4.0", "the header names the release that wrote the file");
+            std::copy(std::begin(current.magic), std::end(current.magic), old.magic);
+            old.version = 1;
+            old.flags = current.flags;
+            std::copy(std::begin(current.sourceSha), std::end(current.sourceSha), old.sourceSha);
+            old.hullSize = current.hullSize;
+            old.domainSize = current.domainSize;
+            std::copy(std::begin(current.payloadSha), std::end(current.payloadSha), old.payloadSha);
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&old), sizeof(old));
+            out.write(reinterpret_cast<const char*>(cold.hull.data()), std::streamsize(cold.hull.size()));
+            out.write(reinterpret_cast<const char*>(cold.domain.data()), std::streamsize(cold.domain.size()));
+        }
+        Require(!compile(hull).fromCache, "a 1.3.0 cache file is rejected and recompiled");
+        Require(compile(hull).fromCache, "the file is rewritten in this release's format");
+        // So is this version's own layout from another release.
+        {
+            std::fstream poke(file, std::ios::binary | std::ios::in | std::ios::out);
+            poke.seekp(std::streamoff(offsetof(ShaderCompiler::detail::CacheHeader, release)));
+            poke.write("1.3.0", 5);
+        }
+        Require(!compile(hull).fromCache && compile(hull).fromCache, "another release's file is rejected and rewritten");
+        Require(ShaderCompiler::DefaultCacheDirectory().filename() == "1.4.0", "each release has its own cache folder");
+
+        // bypassCacheRead skips loading the file but still writes a fresh cache entry.
+        {
+            ShaderCompiler::Job job;
+            job.hullSource = hull;
+            job.domainSource = domain;
+            job.useDiskCache = true;
+            job.bypassCacheRead = true;
+            ShaderCompiler::Compile(job);
+            Require(job.error.empty() && !job.fromCache && fs::exists(file),
+                    "bypassCacheRead compiles from source and keeps writing cache");
+        }
+        Require(compile(hull).fromCache, "file written by bypassCacheRead hits on next compile");
+
+        // At the 512-file cap, overwriting an existing corrupted file still recovers.
+        for (size_t i = 0; i < ShaderCompiler::detail::kMaxCacheFiles; ++i) {
+            std::ofstream dummy(dir / ("pad_" + std::to_string(i) + ".dxbc"), std::ios::binary);
+            dummy.put('x');
+        }
+        {
+            std::fstream poke(file, std::ios::binary | std::ios::in | std::ios::out);
+            poke.seekg(std::streamoff(sizeof(ShaderCompiler::detail::CacheHeader)));
+            const int byte = poke.get();
+            poke.seekp(std::streamoff(sizeof(ShaderCompiler::detail::CacheHeader)));
+            poke.put(char(byte ^ 0xFF));
+            Require(poke.good(), "corrupted existing entry at cap");
+        }
+        Require(!compile(hull).fromCache, "corrupted file at cap is rejected");
+        Require(compile(hull).fromCache, "existing corrupted file is overwritten even at the 512-file cap");
+
+        ShaderCompiler::InvalidateCache(cold.key);
+        Require(!fs::exists(file), "InvalidateCache removes the file");
+        Require(!compile(hull).fromCache, "the next compile after InvalidateCache misses");
+
+        for (const auto& entry : fs::directory_iterator(dir))
+            Require(entry.path().extension() != ".tmp", "no temporary files are left behind");
+        std::puts("PASS shader disk cache: miss, hit, source change, corrupt/truncated/cap recovery, bypassRead, invalidate, other releases");
+    }
 }
 
 int main() {
     try {
+        TestShaderDiskCache();
         using namespace AuthoredSnowMath;
         Require(std::abs(SnowMarkDepth::Resolve(4.7f, 35.0f, 0.5f) - 17.5f) < 1e-4f,
                 "mesh and full terrain snow use identical trench depth");

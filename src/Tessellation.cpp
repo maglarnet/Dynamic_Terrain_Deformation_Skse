@@ -785,6 +785,27 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 				const auto ds = globals::d3d::device->CreateDomainShader(job->domain->GetBufferPointer(),
 					job->domain->GetBufferSize(), nullptr, &pair.ds);
 				pair.failed = FAILED(hs) || FAILED(ds);
+				if (pair.failed && job->fromCache) {
+					// The device rejected cached bytecode: drop the file and compile from source once
+					// (bypassCacheRead skips reading the bad file while still storing the fresh compile).
+					pair.Release();
+					ShaderCompiler::InvalidateCacheFile(job->cacheFile);
+					logger::warn("Terrain shader cache {} rejected by the device (hs={:08X}, ds={:08X}); recompiling",
+						job->cacheKey, static_cast<uint32_t>(hs), static_cast<uint32_t>(ds));
+					auto retry = std::make_shared<ShaderCompiler::Job>();
+					retry->hullSource = job->hullSource;
+					retry->domainSource = job->domainSource;
+					retry->useDiskCache = Settings::shaderDiskCache;
+					retry->bypassCacheRead = true;
+					pair.pending = retry;
+					pair.failed = false;
+					if (Settings::asyncShaderCompilation) {
+						ShaderCompiler::GetWorker().Submit(retry);
+						return false;
+					}
+					ShaderCompiler::Compile(*retry);
+					return FinishPair(pair);
+				}
 				if (!pair.failed) {
 					if (!TerrainProcessingGuard::Mark(pair.hs) || !TerrainProcessingGuard::Mark(pair.ds)) {
 						logger::error("Terrain processing guard: could not mark shader ownership");
@@ -796,8 +817,8 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 						static_cast<uint32_t>(hs), static_cast<uint32_t>(ds));
 				}
 			}
-			logger::info("Terrain shader pair: compiler {:.2f} ms, {}", job->milliseconds,
-				pair.failed ? "failed (vanilla fallback)" : "ready");
+			logger::info("Terrain shader pair: {} {:.2f} ms, {}", job->fromCache ? "cache" : "compiler",
+				job->milliseconds, pair.failed ? "failed (vanilla fallback)" : "ready");
 			pair.pending.reset();
 			return !pair.failed;
 		}
@@ -851,6 +872,7 @@ PatchConstants PatchConstantFn(InputPatch<CP,3> patch) {
 			pair.pending = std::make_shared<ShaderCompiler::Job>();
 			pair.pending->hullSource = hsSource;
 			pair.pending->domainSource = dsSource;
+			pair.pending->useDiskCache = Settings::shaderDiskCache;
 			if (Settings::asyncShaderCompilation) {
 				ShaderCompiler::GetWorker().Submit(pair.pending);
 			} else {

@@ -198,6 +198,7 @@ namespace Settings
 	inline float snowStampRimLean{ 1.0f };
 	inline float snowStampChurn{ 0.80f };
 	inline bool asyncShaderCompilation{ true };
+	inline bool shaderDiskCache{ true };
 
 	inline float stampSlopeLimit{ 50.0f };
 

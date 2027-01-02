@@ -169,6 +169,8 @@ namespace
 		if (!device) {
 			return;
 		}
+		// Nothing here may read from or write to the player's own shader cache.
+		Settings::shaderDiskCache = false;
 		globals::d3d::device = device.Get();
 		globals::d3d::context = context.Get();
 
